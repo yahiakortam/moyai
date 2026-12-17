@@ -10,6 +10,8 @@ export interface IssueJob extends IssueRef {
   attempts: number
   sourceUpdatedAt: string
   policyRevision: string | null
+  /** Digest of the title and body in the webhook. Null for work queued before it was recorded. */
+  reportDigest: string | null
 }
 
 export interface IssueDecision {
@@ -28,12 +30,12 @@ export interface ReviewRow {
 }
 
 export interface GitHubIssueStore {
-  enqueue(ref: IssueRef, deliveryKey: string, fingerprint: string, updatedAt: string, policy?: IssuePolicy): Promise<boolean>
+  enqueue(ref: IssueRef, deliveryKey: string, fingerprint: string, updatedAt: string, policy?: IssuePolicy, reportDigest?: string): Promise<boolean>
   claim(): Promise<IssueJob | undefined>
   finish(job: IssueJob, assessment: IssueAssessment, decision?: IssueDecision): Promise<boolean>
   retry(job: IssueJob): Promise<void>
   get(repositoryId: number, number: number): Promise<{ status: string; assessment: IssueAssessment | null } | undefined>
-  reviews(repositoryId: number, repository: string, offset: number, number?: number): Promise<ReviewRow[]>
+  reviews(repositoryId: number, offset: number, number?: number): Promise<ReviewRow[]>
   decide(repositoryId: number, number: number, revision: string, decision: IssueDecision): Promise<boolean>
 }
 
@@ -72,7 +74,7 @@ function summary(row: State) {
 export class PostgresGitHubIssues implements GitHubIssueStore {
   constructor(private pool: pg.Pool, private db: NodePgDatabase<Record<string, unknown>>) {}
 
-  async enqueue(ref: IssueRef, deliveryKey: string, fingerprint: string, updatedAt: string, policy?: IssuePolicy) {
+  async enqueue(ref: IssueRef, deliveryKey: string, fingerprint: string, updatedAt: string, policy?: IssuePolicy, reportDigest?: string) {
     // A receipt and its work commit together. Advance the source watermark even on a
     // no-op. A changed snapshot resets attempts but preserves an in-flight lease,
     // so its owner can release the row without publishing a stale assessment.
@@ -82,8 +84,8 @@ export class PostgresGitHubIssues implements GitHubIssueStore {
         ON CONFLICT DO NOTHING RETURNING delivery_id
       )
       INSERT INTO github_issues AS i (repository_id, issue_number, ref, fingerprint, source_updated_at, queued_by,
-        policy_revision, review_after, available_at)
-      SELECT $2, $3, $4, $5, $6, delivery_id, $7, now() + $8 * interval '1 minute', now() + $8 * interval '1 minute' FROM receipt
+        policy_revision, review_after, available_at, report_digest)
+      SELECT $2, $3, $4, $5, $6, delivery_id, $7, now() + $8 * interval '1 minute', now() + $8 * interval '1 minute', $9::text FROM receipt
       ON CONFLICT (repository_id, issue_number) DO UPDATE SET
         ref = excluded.ref, fingerprint = excluded.fingerprint, source_updated_at = excluded.source_updated_at,
         queued_by = CASE WHEN i.fingerprint <> excluded.fingerprint THEN excluded.queued_by ELSE i.queued_by END,
@@ -93,22 +95,30 @@ export class PostgresGitHubIssues implements GitHubIssueStore {
         policy_revision = CASE WHEN i.fingerprint <> excluded.fingerprint THEN excluded.policy_revision ELSE i.policy_revision END,
         review_revision = CASE WHEN i.fingerprint <> excluded.fingerprint THEN excluded.review_revision ELSE i.review_revision END,
         review_after = CASE WHEN i.fingerprint <> excluded.fingerprint THEN excluded.review_after ELSE i.review_after END,
+        report_digest = CASE WHEN i.fingerprint <> excluded.fingerprint THEN excluded.report_digest ELSE i.report_digest END,
         available_at = CASE WHEN i.fingerprint <> excluded.fingerprint AND i.claim IS NULL THEN excluded.available_at ELSE i.available_at END
       WHERE excluded.source_updated_at >= i.source_updated_at
       RETURNING queued_by = $1 AS queued`, [deliveryKey, ref.repositoryId, ref.number, reference(ref), fingerprint, updatedAt,
-      policy?.revision ?? null, policy?.waitMinutes ?? 0])
+      policy?.revision ?? null, policy?.waitMinutes ?? 0, reportDigest ?? null])
     return row?.queued ?? false
   }
 
   async claim() {
     const claim = randomUUID()
-    const { rows: [row] } = await this.pool.query<{ ref: IssueRef; attempts: number; source_updated_at: Date; policy_revision: string | null }>(`
+    const { rows: [row] } = await this.pool.query<{
+      ref: IssueRef; attempts: number; source_updated_at: Date; policy_revision: string | null; report_digest: string | null
+    }>(`
       UPDATE github_issues SET claim = $1, attempts = attempts + 1, available_at = now() + $2 * interval '1 ms'
       WHERE (repository_id, issue_number) = (
         SELECT repository_id, issue_number FROM github_issues WHERE available_at <= now() AND (review_after IS NULL OR review_after <= now())
         ORDER BY available_at LIMIT 1 FOR UPDATE SKIP LOCKED
-      ) RETURNING ref, attempts, source_updated_at, policy_revision`, [claim, leaseMs])
-    if (row) return { ...row.ref, attempts: row.attempts, claim, sourceUpdatedAt: row.source_updated_at.toISOString(), policyRevision: row.policy_revision }
+      ) RETURNING ref, attempts, source_updated_at, policy_revision, report_digest`, [claim, leaseMs])
+    if (row) {
+      return {
+        ...row.ref, attempts: row.attempts, claim, sourceUpdatedAt: row.source_updated_at.toISOString(),
+        policyRevision: row.policy_revision, reportDigest: row.report_digest,
+      }
+    }
   }
 
   private async release(job: IssueJob, assessment: IssueAssessment | null, delay: number | null, decision?: IssueDecision) {
@@ -140,13 +150,15 @@ export class PostgresGitHubIssues implements GitHubIssueStore {
     if (row) return summary(row)
   }
 
-  async reviews(repositoryId: number, repository: string, offset: number, number?: number) {
+  // The numeric repository ID is permanent. Rows keep the name from their last event, so
+  // matching it here would hide records after a rename.
+  async reviews(repositoryId: number, offset: number, number?: number) {
     const result = await this.pool.query<ReviewRow>(`
       SELECT ref, source_updated_at AS updated, review_revision AS revision, assessment, decision,
         available_at IS NOT NULL AS waiting FROM github_issues
-      WHERE repository_id = $1 AND ref->>'repository' = $2 AND ($3::int IS NULL OR issue_number = $3)
-      ORDER BY source_updated_at DESC, issue_number DESC LIMIT $4 OFFSET $5`,
-    [repositoryId, repository, number, reviewPageSize + 1, offset])
+      WHERE repository_id = $1 AND ($2::int IS NULL OR issue_number = $2)
+      ORDER BY source_updated_at DESC, issue_number DESC LIMIT $3 OFFSET $4`,
+    [repositoryId, number, reviewPageSize + 1, offset])
     return result.rows
   }
 
@@ -166,6 +178,7 @@ interface MemoryIssue extends State {
   available_at: number | null
   reviewAfter: number
   policyRevision: string | null
+  reportDigest: string | null
   revision: string
   decision: IssueDecision | null
 }
@@ -174,7 +187,7 @@ export class MemoryGitHubIssues implements GitHubIssueStore {
   private rows = new Map<string, MemoryIssue>()
   constructor(private deliveries: Set<string>) {}
 
-  async enqueue(ref: IssueRef, deliveryKey: string, fingerprint: string, updatedAt: string, policy?: IssuePolicy) {
+  async enqueue(ref: IssueRef, deliveryKey: string, fingerprint: string, updatedAt: string, policy?: IssuePolicy, reportDigest?: string) {
     if (this.deliveries.has(deliveryKey)) return false
     this.deliveries.add(deliveryKey)
     const key = `${ref.repositoryId}:${ref.number}`
@@ -189,7 +202,7 @@ export class MemoryGitHubIssues implements GitHubIssueStore {
     this.rows.set(key, {
       ref: reference(ref), fingerprint, updated, attempts: 0, assessment: null,
       claim: row?.claim ?? null, available_at: row?.claim ? row.available_at : reviewAfter,
-      reviewAfter, policyRevision: policy?.revision ?? null, revision: randomUUID(), decision: null,
+      reviewAfter, policyRevision: policy?.revision ?? null, reportDigest: reportDigest ?? null, revision: randomUUID(), decision: null,
     })
     return true
   }
@@ -203,7 +216,10 @@ export class MemoryGitHubIssues implements GitHubIssueStore {
     if (!next) return
     next.available_at = now + leaseMs
     next.claim = randomUUID()
-    return { ...next.ref, attempts: ++next.attempts, claim: next.claim, sourceUpdatedAt: new Date(next.updated).toISOString(), policyRevision: next.policyRevision }
+    return {
+      ...next.ref, attempts: ++next.attempts, claim: next.claim, sourceUpdatedAt: new Date(next.updated).toISOString(),
+      policyRevision: next.policyRevision, reportDigest: next.reportDigest,
+    }
   }
 
   private release(job: IssueJob, assessment: IssueAssessment | null, delay: number | null, decision?: IssueDecision) {
@@ -231,9 +247,9 @@ export class MemoryGitHubIssues implements GitHubIssueStore {
     if (row) return summary(row)
   }
 
-  async reviews(repositoryId: number, repository: string, offset: number, number?: number) {
+  async reviews(repositoryId: number, offset: number, number?: number) {
     return [...this.rows.values()]
-      .filter(({ ref }) => ref.repositoryId === repositoryId && ref.repository === repository && (!number || ref.number === number))
+      .filter(({ ref }) => ref.repositoryId === repositoryId && (!number || ref.number === number))
       .sort((a, b) => b.updated - a.updated || b.ref.number - a.ref.number)
       .slice(offset, offset + reviewPageSize + 1)
       .map(({ ref, updated, revision, assessment, decision, available_at }) =>

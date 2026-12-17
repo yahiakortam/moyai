@@ -87,7 +87,7 @@ for (const backend of ["memory", "postgres"]) {
     assert.ok(await inbox.enqueue(ref, "github:g", "fixed", later))
     const active = await inbox.claim()
     assert.equal(active?.attempts, 1)
-    const list = (offset = 0) => inbox.reviews(ref.repositoryId, ref.repository, offset)
+    const list = (offset = 0) => inbox.reviews(ref.repositoryId, offset)
     const [pending] = await list()
     const cancelled = { by: "admin", at: later, status: "cancelled" } as const
     assert.equal(await replica.decide(ref.repositoryId, ref.number, pending.revision, cancelled), true)
@@ -113,11 +113,42 @@ for (const backend of ["memory", "postgres"]) {
     assert.equal(await inbox.decide(ref.repositoryId, ref.number, pending.revision, cancelled), false)
     const results = await Promise.all([inbox, replica].map(db => db.decide(ref.repositoryId, ref.number, decided.revision, cancelled)))
     assert.equal(results.filter(Boolean).length, 1)
-    assert.deepEqual(await inbox.reviews(ref.repositoryId, "org/renamed", 0), [])
+    // Rows keep the name from their last event. A rename must not hide them, but another repository's must stay hidden.
+    assert.equal((await inbox.reviews(ref.repositoryId, 0, ref.number)).length, 1)
+    assert.deepEqual(await inbox.reviews(ref.repositoryId + 1, 0), [])
     for (let number = 5; number <= 30; number++) {
       await inbox.enqueue({ ...ref, number }, "github:page-" + number, "next", later)
     }
     assert.equal((await list()).length, 26)
     assert.deepEqual((await list(25)).map(row => row.ref.number), [5, 4])
+  })
+
+  test(`${backend} carries the delivered report digest to the worker and replaces it only when the report changes`, async t => {
+    const connectionString = process.env.MOYAI_TEST_DATABASE_URL
+    if (backend === "postgres" && !connectionString) return t.skip("MOYAI_TEST_DATABASE_URL not set")
+    const schema = "issue_test_" + randomUUID().replaceAll("-", "")
+    const pool = backend === "postgres" ? new pg.Pool({ connectionString, options: `-c search_path=${schema}` }) : undefined
+    const store = pool ? new PostgresStore(pool) : new MemoryStore()
+    t.after(async () => {
+      try { await pool?.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`) }
+      finally { await store.close() }
+    })
+    if (pool) await pool.query(`CREATE SCHEMA "${schema}"`)
+    await store.init()
+    const inbox = store.githubIssues
+    const at = "2026-01-01T00:00:00Z"
+    assert.equal(await inbox.enqueue(ref, "github:digest-1", "first", at, undefined, "digest-a"), true)
+    const first = await inbox.claim()
+    assert.equal(first?.reportDigest, "digest-a")
+    assert.ok(await inbox.finish(first!, assessment))
+    // A delivery that does not change the report keeps the recorded digest.
+    assert.equal(await inbox.enqueue(ref, "github:digest-2", "first", at, undefined, "digest-b"), false)
+    assert.equal(await inbox.enqueue(ref, "github:digest-3", "second", at, undefined, "digest-c"), true)
+    assert.equal((await inbox.claim())?.reportDigest, "digest-c")
+    // Work queued before the digest existed has none and skips the comparison.
+    assert.equal(await inbox.enqueue({ ...ref, number: 9 }, "github:digest-4", "legacy", at), true)
+    const legacy = await inbox.claim()
+    assert.equal(legacy?.number, 9)
+    assert.equal(legacy?.reportDigest, null)
   })
 }

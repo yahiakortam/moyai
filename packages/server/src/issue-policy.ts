@@ -45,7 +45,7 @@ export function ineligible(issue: IssueSnapshot, policy: IssuePolicy) {
 
 // GitHub can deliver two edits within one timestamp. Compare the report too,
 // without retaining its body in the database or returning it to the browser.
-export function reportDigest(issue: IssueSnapshot) {
+export function reportDigest(issue: Pick<IssueSnapshot, "title" | "body">) {
   return createHash("sha256").update(JSON.stringify([
     issue.title, issue.body,
   ])).digest("hex")

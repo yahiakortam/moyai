@@ -61,6 +61,7 @@ function IssueQueue({ repository, repositories, onSelect }: {
   const [busy, setBusy] = React.useState<number>()
   const [error, setError] = React.useState("")
   const [editing, setEditing] = React.useState(false)
+  const [policyNotice, setPolicyNotice] = React.useState("")
   const toolbar = React.useRef<HTMLDivElement>(null)
   const disabled = loading || busy !== undefined
 
@@ -99,7 +100,7 @@ function IssueQueue({ repository, repositories, onSelect }: {
         onChange={value => onSelect(Number(value))} />
       <div className="management-actions">
         <Button variant="ghost" disabled={disabled} onClick={() => load(offset)}><RefreshCw />Refresh</Button>
-        <Button variant="outline" disabled={disabled || !page} onClick={() => setEditing(true)}><Settings2 />Monitoring settings</Button>
+        <Button variant="outline" disabled={disabled || !page} onClick={() => { setPolicyNotice(""); setEditing(true) }}><Settings2 />Monitoring settings</Button>
       </div>
     </div>
     {error && <ErrorNotice>{error}</ErrorNotice>}
@@ -149,14 +150,20 @@ function IssueQueue({ repository, repositories, onSelect }: {
           <Button variant="outline" disabled={disabled || !page.hasMore} onClick={() => load(offset + PAGE_SIZE)}>Next</Button>
         </div>
       </div>}
-      {editing && <PolicyDialog repository={repository} policy={page.policy}
-        onClose={() => setEditing(false)} onSaved={() => { setEditing(false); void load(offset) }} />}
+      {/* A new revision remounts the form, so it shows the latest saved values after a conflict. */}
+      {editing && <PolicyDialog key={page.policy.revision} repository={repository} policy={page.policy} notice={policyNotice}
+        onClose={() => setEditing(false)} onSaved={() => { setEditing(false); void load(offset) }}
+        onConflict={async () => {
+          setPolicyNotice("These settings were changed by someone else. The latest values are shown. Review them and save again.")
+          await load(offset)
+        }} />}
     </>}
   </>
 }
 
-function PolicyDialog({ repository, policy, onClose, onSaved }: {
-  repository: Repository; policy: IssuePolicy; onClose: () => void; onSaved: () => void
+function PolicyDialog({ repository, policy, notice, onClose, onSaved, onConflict }: {
+  repository: Repository; policy: IssuePolicy; notice: string; onClose: () => void; onSaved: () => void
+  onConflict: () => Promise<void>
 }) {
   const formId = React.useId()
   const [saving, setSaving] = React.useState(false)
@@ -180,8 +187,11 @@ function PolicyDialog({ repository, policy, onClose, onSaved }: {
         waitMinutes: Number(data.get("waitMinutes")), maxConcurrency: Number(data.get("maxConcurrency")),
       })
       onSaved()
-    } catch (cause) { setError(errorMessage(cause)) }
-    finally { setSaving(false) }
+    } catch (cause) {
+      // The revision this form holds is stale. Reload it instead of letting every retry fail.
+      if (cause instanceof ApiError && cause.status === 409) await onConflict()
+      else setError(errorMessage(cause))
+    } finally { setSaving(false) }
   }
 
   return <ManagementDialog open title="Monitoring settings" description={repository.name}
@@ -207,6 +217,7 @@ function PolicyDialog({ repository, policy, onClose, onSaved }: {
           <input name="maxConcurrency" type="number" min={1} max={10} required defaultValue={policy.maxConcurrency} />
         </Field>
       </div></div>
+      {notice && <ErrorNotice>{notice}</ErrorNotice>}
       {error && <ErrorNotice>{error}</ErrorNotice>}
     </form>
   </ManagementDialog>

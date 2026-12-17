@@ -509,6 +509,8 @@ CREATE TABLE IF NOT EXISTS schedule_changes (
 `ALTER TABLE github_issues ADD COLUMN IF NOT EXISTS review_revision UUID NOT NULL DEFAULT gen_random_uuid(),
   ADD COLUMN IF NOT EXISTS decision JSONB, ADD COLUMN IF NOT EXISTS policy_revision TEXT,
   ADD COLUMN IF NOT EXISTS review_after TIMESTAMPTZ`,
+// The report the webhook described, so a worker can tell when GitHub is still serving older text.
+`ALTER TABLE github_issues ADD COLUMN IF NOT EXISTS report_digest TEXT`,
 // Older candidate assessments cannot prove which report was reviewed. Recheck
 // them once without inheriting any automatic approval policy.
 `UPDATE github_issues SET available_at = now(), attempts = 0, assessment = NULL,

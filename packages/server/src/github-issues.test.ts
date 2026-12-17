@@ -6,12 +6,16 @@ import type { IssuePage, IssuePolicy } from "@moyai/shared"
 import { signSessionToken } from "./auth/auth.js"
 import { loadConfig } from "./config.js"
 import { GitHubAccess } from "./github.js"
-import type { IssueSnapshot } from "./github-issues.js"
+import type { IssueRef, IssueSnapshot } from "./github-issues.js"
+import { MemoryStore, type Store } from "./db/store.js"
 import { createServer } from "./index.js"
 import type { IssueClassifier } from "./issue-classifier.js"
 
 const secret = "test-github-issue-secret"
 const timestamp = "2026-12-17T10:00:00Z"
+// Live data is a second newer than the delivery unless a test says otherwise. At the same
+// second GitHub's text must match the delivery, which separate tests cover.
+const liveTimestamp = "2026-12-17T10:00:01Z"
 const admin = "/api/admin/github-issues"
 const repository = `${admin}/91`
 const event = {
@@ -24,21 +28,21 @@ const event = {
   },
 }
 
-async function fixture(t: TestContext, env: NodeJS.ProcessEnv = {}) {
+async function fixture(t: TestContext, env: NodeJS.ProcessEnv = {}, shared?: Store) {
   const config = loadConfig({
     MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_CHECKPOINT_STORAGE: "local",
     MOYAI_GITHUB_ISSUE_REPOSITORIES: "Example/project@91", GITHUB_WEBHOOK_SECRET: secret, ...env,
   })
   const github = new GitHubAccess(config)
   const current: IssueSnapshot = {
-    state: "open", title: "CSV failure", body: "Latest private report", updatedAt: timestamp,
+    state: "open", title: "CSV failure", body: "Latest private report", updatedAt: liveTimestamp,
     assigned: false, labels: ["bug"], openPullRequests: [],
   }
-  const lookup = t.mock.method(github, "readMonitoredIssue", async () => current)
+  const lookup = t.mock.method(github, "readMonitoredIssue", async (_ref: IssueRef) => current)
   const classify = t.mock.fn<IssueClassifier>(async () => ({
     status: "candidate", reason: "test_assessment",
   }))
-  const server = await createServer({ config, github, issueClassifier: classify })
+  const server = await createServer({ config, github, issueClassifier: classify, ...(shared && { store: shared }) })
   t.after(() => server.close())
   const inbox = server.store.githubIssues
   async function deliver(id: string, data: unknown = event, key = secret) {
@@ -75,7 +79,7 @@ async function fixture(t: TestContext, env: NodeJS.ProcessEnv = {}) {
   function decide(action: string, revision: string) {
     return app.inject({ method: "POST", url: `${repository}/3`, payload: { action, revision } })
   }
-  return { app, deliver, result, page, configure, decide, inbox, current, lookup, classify, store: server.store }
+  return { app, deliver, result, page, configure, decide, inbox, current, lookup, classify, store: server.store, close: () => server.close() }
 }
 
 describe("GitHub issue intake", () => {
@@ -115,7 +119,7 @@ describe("GitHub issue intake", () => {
     const { digest, ...assessment } = await result()
     assert.match(digest ?? "", /^[a-f0-9]{64}$/)
     assert.deepEqual(assessment, {
-      title: "CSV failure", updatedAt: timestamp, status: "candidate", reason: "test_assessment", openPullRequests: [],
+      title: "CSV failure", updatedAt: liveTimestamp, status: "candidate", reason: "test_assessment", openPullRequests: [],
     })
     assert.equal(lookup.mock.callCount(), 1)
     assert.equal(classify.mock.callCount(), 1)
@@ -140,6 +144,43 @@ describe("GitHub issue intake", () => {
     assert.equal(retry.mock.callCount(), 1)
     assert.equal((await inbox.get(91, 3))?.status, "pending")
     assert.equal(classify.mock.callCount(), 0)
+  })
+
+  it("defers assessment when GitHub serves different text at the delivery's own timestamp", async t => {
+    // Two edits can share a second. Until the live text matches what the webhook described,
+    // a result for it could be approved under a fingerprint that describes newer text.
+    const { deliver, inbox, classify, current, store } = await fixture(t)
+    current.updatedAt = timestamp
+    const retry = t.mock.method(inbox, "retry")
+    await deliver("same-second")
+    for (let i = 0; i < 100 && !retry.mock.callCount(); i++) await delay(10)
+    assert.equal(retry.mock.callCount(), 1)
+    assert.equal((await inbox.get(91, 3))?.status, "pending")
+    assert.equal(classify.mock.callCount(), 0)
+    assert.deepEqual(await store.listSessions(), [])
+  })
+
+  it("assesses live text at the delivery's own timestamp once it matches the delivery", async t => {
+    const { deliver, result, classify, current } = await fixture(t)
+    Object.assign(current, { updatedAt: timestamp, title: event.issue.title, body: event.issue.body })
+    await deliver("matching")
+    assert.equal((await result()).status, "candidate")
+    assert.deepEqual(classify.mock.calls[0].arguments, [{ title: "Export broken", body: "Original report" }])
+  })
+
+  it("rechecks the text of a redelivered edit within the same second", async t => {
+    const { deliver, inbox, classify, current } = await fixture(t)
+    Object.assign(current, { updatedAt: timestamp, title: "Export broken", body: "First report" })
+    await deliver("first-edit", { ...event, issue: { ...event.issue, body: "First report" } })
+    for (let i = 0; i < 100 && !(await inbox.get(91, 3))?.assessment; i++) await delay(10)
+    assert.equal(classify.mock.callCount(), 1)
+    // A second edit in the same second changes the report. GitHub still serves the first.
+    const retry = t.mock.method(inbox, "retry")
+    await deliver("second-edit", { ...event, issue: { ...event.issue, body: "Second report" } })
+    for (let i = 0; i < 100 && !retry.mock.callCount(); i++) await delay(10)
+    assert.equal(retry.mock.callCount(), 1)
+    assert.equal(classify.mock.callCount(), 1)
+    assert.equal((await inbox.get(91, 3))?.assessment, null)
   })
 
   it("re-evaluates changed reports and skips existing work, closed issues and excluded labels before classification", async t => {
@@ -194,6 +235,25 @@ describe("GitHub issue review", () => {
     assert.equal((await app.inject({ method: "POST", url: `${other}/3`, payload })).statusCode, 404)
     assert.equal(lookup.mock.callCount(), 1)
     assert.equal((await page()).issues[0].status, "pending")
+  })
+
+  it("keeps review records visible and readable after the operator updates the allowlist for a rename", async t => {
+    const store = new MemoryStore()
+    const before = await fixture(t, {}, store)
+    await before.deliver("before-rename")
+    await before.result()
+    await before.close()
+
+    const after = await fixture(t, { MOYAI_GITHUB_ISSUE_REPOSITORIES: "Example/renamed@91" }, store)
+    assert.deepEqual((await after.app.inject(admin)).json().repositories, [{ id: 91, name: "example/renamed" }])
+    const { issues: [pending] } = await after.page()
+    assert.equal(pending.status, "pending")
+    // The row still holds the name from its last event. The live read must use the listed name.
+    assert.equal((await after.decide("approve", pending.revision)).statusCode, 200)
+    assert.equal(after.lookup.mock.calls[0].arguments[0].repository, "example/renamed")
+    assert.equal((await after.page()).issues[0].status, "approved")
+    // A delivery under the old name is no longer accepted.
+    assert.equal((await after.deliver("old-name")).json().handled, false)
   })
 
   it("validates policy changes, rejects stale writes and pauses new intake", async t => {

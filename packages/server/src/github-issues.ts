@@ -65,6 +65,13 @@ export class GitHubIssues {
     return this.repositories.includes(`${ref.repository.toLowerCase()}@${ref.repositoryId}`)
   }
 
+  // The numeric ID is the identity. Work queued before a rename still carries the old name,
+  // so read it under the name the operator has listed now.
+  private current(ref: IssueRef): IssueRef | undefined {
+    const entry = this.repositories.find(item => item.endsWith(`@${ref.repositoryId}`))
+    return entry ? { ...ref, repository: entry.slice(0, entry.lastIndexOf("@")) } : undefined
+  }
+
   async receive(body: Record<string, unknown>, deliveryKey: string) {
     if (typeof body.action !== "string" || !actions.has(body.action)) return { handled: false }
     const { repository, installation, issue } = issueEvent.parse(body)
@@ -84,7 +91,9 @@ export class GitHubIssues {
       issue.assignees.length > 0, exclusion === "label_mismatch" ? exclusion : !!exclusion,
       body.action === "deleted" || body.action === "transferred",
     ])).digest("hex")
-    const queued = await this.store.githubIssues.enqueue(ref, deliveryKey, fingerprint, issue.updated_at, policy)
+    // GitHub timestamps have one-second precision. Remember which text this event described.
+    const digest = reportDigest({ title: issue.title, body: issue.body ?? "" })
+    const queued = await this.store.githubIssues.enqueue(ref, deliveryKey, fingerprint, issue.updated_at, policy, digest)
     if (queued) this.wake()
     return { handled: true, deduplicated: !queued }
   }
@@ -95,12 +104,19 @@ export class GitHubIssues {
     if (!policy.enabled) {
       return { status: "skipped", reason: "paused", title: "", openPullRequests: [], updatedAt: ref.sourceUpdatedAt, policyRevision: policy.revision }
     }
-    const issue = this.monitors(ref) ? await this.github.readMonitoredIssue(ref) : null
+    const listed = this.current(ref)
+    const issue = listed ? await this.github.readMonitoredIssue(listed) : null
     if (!issue) {
       return { status: "skipped", reason: "unavailable", title: "", openPullRequests: [], updatedAt: ref.sourceUpdatedAt }
     }
     const { title, body, updatedAt, openPullRequests } = issue
-    if (Date.parse(updatedAt) < Date.parse(ref.sourceUpdatedAt)) throw new Error("GitHub issue data is behind its webhook")
+    const webhookTime = Date.parse(ref.sourceUpdatedAt)
+    if (Date.parse(updatedAt) < webhookTime) throw new Error("GitHub issue data is behind its webhook")
+    // At the same second the live text may still be the version before this edit. Wait for it to
+    // catch up rather than approving older text under a fingerprint that describes newer text.
+    if (Date.parse(updatedAt) === webhookTime && ref.reportDigest && ref.reportDigest !== reportDigest(issue)) {
+      throw new Error("GitHub issue text is behind its webhook")
+    }
     const result = { title, updatedAt, openPullRequests }
     const skip = ineligible(issue, policy)
     if (skip) return { ...result, status: "skipped", reason: skip, policyRevision: policy.revision }

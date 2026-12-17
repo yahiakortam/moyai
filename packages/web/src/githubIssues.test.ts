@@ -32,11 +32,13 @@ test("only admins open GitHub issue reviews and decisions use the displayed revi
   const policies: unknown[] = []
   let enabled = false
   let revision = "initial"
+  let policyRevision = "default"
+  let policyLabels: string[] = []
   t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
     requests.push(path)
     if (path === base) return Response.json({ repositories: [{ id: 42, name: "org/project" }] })
     if (path === base + "/42?offset=0") return Response.json({
-      policy: { enabled, autoApprove: false, labels: [], waitMinutes: 0, maxConcurrency: 1, revision: "default" },
+      policy: { enabled, autoApprove: false, labels: policyLabels, waitMinutes: 0, maxConcurrency: 1, revision: policyRevision },
       issues: [{ number: 7, title: "Fix search", status: decisions.length > 1 ? "approved" : "pending",
         revision, openPullRequests: [], reason: "reproduction_provided", updatedAt: "2026-04-01T00:00:00Z" }],
       hasMore: true,
@@ -45,7 +47,10 @@ test("only admins open GitHub issue reviews and decisions use the displayed revi
     if (path === base + "/42" && init.method === "PUT") {
       const policy = JSON.parse(String(init.body))
       policies.push(policy)
+      if (policy.revision !== policyRevision) return Response.json({ error: "Monitoring settings changed." }, { status: 409 })
       enabled = policy.enabled
+      policyLabels = policy.labels
+      policyRevision = "saved-" + policies.length
       return Response.json({ policy })
     }
     if (path === base + "/42/7" && init.method === "POST") {
@@ -86,6 +91,19 @@ test("only admins open GitHub issue reviews and decisions use the displayed revi
     enabled: true, autoApprove: false, labels: ["bug", "priority, high"], waitMinutes: 0,
     maxConcurrency: 1, revision: "default",
   }])
+  // Another admin saves while this form is open. A conflict reloads the latest settings instead of failing every retry.
+  policies.length = 0
+  await click("Monitoring settings")
+  policyRevision = "elsewhere"
+  policyLabels = ["triage"]
+  await click("Save settings")
+  assert.equal(policies.length, 1)
+  assert.equal(policies[0] && (policies[0] as { revision: string }).revision, "saved-1")
+  assert.match(document.body.textContent!, /changed by someone else/)
+  assert.equal(document.querySelector<HTMLTextAreaElement>("[name=labels]")!.value, "triage")
+  await click("Save settings")
+  assert.equal((policies[1] as { revision: string }).revision, "elsewhere")
+  assert.equal(document.querySelector("[name=labels]"), null)
   await click("Approve")
   assert.match(document.querySelector('[role="alert"]')!.textContent!, /Issue changed/)
   assert.deepEqual(decisions, [{ action: "approve", revision: "initial" }])

@@ -34,7 +34,7 @@ export function registerIssueRoutes(app: FastifyInstance, config: AppConfig, sto
       if (!repo) return reply.code(404).send(missing)
       const { offset } = Page.parse(request.query)
       const [policy, rows] = await Promise.all([
-        issuePolicy(store, repo.id), store.githubIssues.reviews(repo.id, repo.name, offset),
+        issuePolicy(store, repo.id), store.githubIssues.reviews(repo.id, offset),
       ])
       return { policy, issues: rows.slice(0, reviewPageSize).map(review), hasMore: rows.length > reviewPageSize }
     })
@@ -52,7 +52,7 @@ export function registerIssueRoutes(app: FastifyInstance, config: AppConfig, sto
       if (!repo) return reply.code(404).send(missing)
       const number = IssueNumber.parse(request.params.number)
       const { action, revision } = IssueActionSchema.parse(request.body)
-      const [row] = await store.githubIssues.reviews(repo.id, repo.name, 0, number)
+      const [row] = await store.githubIssues.reviews(repo.id, 0, number)
       if (!row) return reply.code(404).send({ error: "Issue not found." })
       const { status } = review(row)
       const allowed = action === "cancel" ? status === "waiting" || status === "approved" : status === "pending"
@@ -69,7 +69,8 @@ export function registerIssueRoutes(app: FastifyInstance, config: AppConfig, sto
         // assessment must still match when the decision is committed.
         let issue
         try {
-          issue = await github.readMonitoredIssue(row.ref)
+          // The stored name is from the last event. Read under the name the operator lists now.
+          issue = await github.readMonitoredIssue({ ...row.ref, repository: repo.name })
         } catch {
           return reply.code(503).send({ error: "Could not verify the issue on GitHub. Try again." })
         }
