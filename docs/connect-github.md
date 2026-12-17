@@ -68,6 +68,8 @@ FROM github_issues ORDER BY source_updated_at DESC LIMIT 20;
 
 The database stores identifiers, fingerprints, the latest assessment (including the issue title) and the current decision with its actor and time. It omits the issue body. A missing assessment with a non-null `available_at` means pending or leased work. Failed lookups, including incomplete reference pages, retry up to five attempts. If assessment, decision and `available_at` are all null, check app access and GitHub availability. A new material change queues another evaluation.
 
+GitHub timestamps have one-second precision. If an issue is edited twice within the same second and GitHub keeps serving the earlier text, Moyai refuses to assess text that does not match the latest delivery and retries. After five attempts the issue shows **Checks failed** until its next event, for example another edit. This fails closed, so older text is never approved, but an out-of-order pair of same-second events can need that extra event.
+
 ## Inbound triggers behind an identity proxy
 
 Event providers do not have a browser identity. Expose only the hook paths you use outside interactive proxy authentication, and leave Moyai's request verification enabled.
