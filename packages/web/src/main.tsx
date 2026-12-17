@@ -680,6 +680,7 @@ function App({ account, onAccountChange }: {
         )}
         {activeTab === "automations" && (
           <AutomationsPanel
+            admin={account?.role === "admin"}
             initialTrigger={automationTrigger}
             onInitialTriggerConsumed={() => setAutomationTrigger(undefined)}
             onNavigateIntegrations={() => setActiveTab("integrations")}

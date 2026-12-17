@@ -385,7 +385,7 @@ export class PostgresStore implements Store {
     this.db = db ?? drizzle(this.pool)
     this.transactional = db !== undefined
     this.attachments = new PostgresAttachments(this.pool)
-    this.githubIssues = new PostgresGitHubIssues(this.pool)
+    this.githubIssues = new PostgresGitHubIssues(this.pool, this.db)
   }
 
   warmSlots(pool: string) {

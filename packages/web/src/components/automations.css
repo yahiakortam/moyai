@@ -14,3 +14,5 @@
 @container management-panel (max-width: 620px) {
   .automation-row .management-actions { width: 100%; padding-inline-start: 22px; }
 }
+.issue-row a:hover { color: var(--ui-accent); text-decoration: underline; }
+.issue-row p a { color: var(--ui-accent); }

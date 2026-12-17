@@ -48,6 +48,7 @@ import { GitHubAccess } from "./github.js"
 import { GitHubIssues } from "./github-issues.js"
 import { mockIssueClassifier, type IssueClassifier } from "./issue-classifier.js"
 import { registerGitHubHook, registerGitHubRoutes } from "./routes/github.js"
+import { registerIssueRoutes } from "./routes/github-issues.js"
 import { createWorkloadIdentity } from "./auth/workload-identity.js"
 import { registerWorkloadIdentityRoutes } from "./routes/workload-identity.js"
 import { registerStaticWeb } from "./static-web.js"
@@ -259,8 +260,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     app.addHook("onClose", async () => slack.close())
   }
   registerGitHubRoutes(app, config, github)
+  registerIssueRoutes(app, config, store, github)
   const issues = config.githubIssueRepositories.length
-    ? new GitHubIssues(config.githubIssueRepositories, store.githubIssues, github, deps.issueClassifier ?? mockIssueClassifier)
+    ? new GitHubIssues(config.githubIssueRepositories, store, github, deps.issueClassifier ?? mockIssueClassifier)
     : undefined
   if (issues) {
     app.addHook("onReady", async () => issues.start())

@@ -12,6 +12,8 @@ import type {
   GitHubRepository,
   GitHubStatus,
   HarnessEntry,
+  IssuePage,
+  IssuePolicy,
   Run,
   Session,
   SessionFolder,
@@ -294,6 +296,14 @@ export const api = {
     req<{ automation: Automation }>(`/api/automations/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
   runAutomation: (id: string) =>
     req<{ ok: boolean; sessionId: string | null }>(`/api/automations/${id}/run`, { method: "POST" }),
+
+  listIssueRepositories: () => req<{ repositories: { id: number; name: string }[] }>("/api/admin/github-issues"),
+  listIssues: (repositoryId: number, offset: number) =>
+    req<IssuePage>(`/api/admin/github-issues/${repositoryId}?offset=${offset}`),
+  saveIssuePolicy: (repositoryId: number, policy: IssuePolicy) =>
+    req<{ policy: IssuePolicy }>(`/api/admin/github-issues/${repositoryId}`, { method: "PUT", body: JSON.stringify(policy) }),
+  decideIssue: (repositoryId: number, number: number, action: "approve" | "reject" | "cancel", revision: string) =>
+    req<{ ok: true }>(`/api/admin/github-issues/${repositoryId}/${number}`, { method: "POST", body: JSON.stringify({ action, revision }) }),
 
   slackStatus: () => req<SlackStatus>("/api/admin/integrations/slack"),
   saveSlackApp: (revision: string | null, credentials: { clientId: string; clientSecret: string; signingSecret: string }) =>

@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto"
 import { GitHubRepoName } from "@moyai/shared"
 import { z } from "zod"
-import type { GitHubIssueStore, IssueJob } from "./db/github-issues.js"
+import type { IssueJob } from "./db/github-issues.js"
+import type { Store } from "./db/store.js"
+import { ineligible, issuePolicy, labelExclusion, reportDigest } from "./issue-policy.js"
 import type { GitHubAccess } from "./github.js"
 import type { IssueClassifier } from "./issue-classifier.js"
 
@@ -24,6 +26,8 @@ export interface IssueSnapshot {
 }
 
 export interface IssueAssessment {
+  digest?: string
+  policyRevision?: string
   status: "candidate" | "needs_info" | "skipped"
   reason: string
   openPullRequests: number[]
@@ -45,8 +49,6 @@ const issueEvent = z.object({
 })
 
 const actions = new Set(["opened", "reopened", "edited", "closed", "assigned", "unassigned", "labeled", "unlabeled", "deleted", "transferred"])
-const excludedLabels = new Set(["duplicate", "invalid", "wontfix", "security"])
-const excluded = (label: string) => excludedLabels.has(label.trim().toLowerCase())
 
 export class GitHubIssues {
   private draining?: Promise<void>
@@ -54,7 +56,7 @@ export class GitHubIssues {
 
   constructor(
     private readonly repositories: readonly string[],
-    private readonly store: GitHubIssueStore,
+    private readonly store: Store,
     private readonly github: Pick<GitHubAccess, "readMonitoredIssue">,
     private readonly classify: IssueClassifier,
   ) {}
@@ -71,21 +73,28 @@ export class GitHubIssues {
       installationId: installation.id, issueId: issue.id, number: issue.number,
     }
     if (!this.monitors(ref)) return { handled: false }
+    const policy = await issuePolicy(this.store, ref.repositoryId)
+    if (!policy.enabled) return { handled: false }
 
     // Several actions can describe a single edit. Only eligibility and report
     // changes need another assessment. A removal must invalidate a prior result.
+    const exclusion = labelExclusion(issue.labels.map(label => label.name), policy)
     const fingerprint = createHash("sha256").update(JSON.stringify([
       ref, issue.state, issue.title, issue.body ?? "",
-      issue.assignees.length > 0, issue.labels.some(label => excluded(label.name)),
+      issue.assignees.length > 0, exclusion === "label_mismatch" ? exclusion : !!exclusion,
       body.action === "deleted" || body.action === "transferred",
     ])).digest("hex")
-    const queued = await this.store.enqueue(ref, deliveryKey, fingerprint, issue.updated_at)
+    const queued = await this.store.githubIssues.enqueue(ref, deliveryKey, fingerprint, issue.updated_at, policy)
     if (queued) this.wake()
     return { handled: true, deduplicated: !queued }
   }
 
   private async assess(ref: IssueJob): Promise<IssueAssessment> {
     // Recheck after queueing: an administrator may have removed access in the meantime.
+    const policy = await issuePolicy(this.store, ref.repositoryId)
+    if (!policy.enabled) {
+      return { status: "skipped", reason: "paused", title: "", openPullRequests: [], updatedAt: ref.sourceUpdatedAt, policyRevision: policy.revision }
+    }
     const issue = this.monitors(ref) ? await this.github.readMonitoredIssue(ref) : null
     if (!issue) {
       return { status: "skipped", reason: "unavailable", title: "", openPullRequests: [], updatedAt: ref.sourceUpdatedAt }
@@ -93,15 +102,11 @@ export class GitHubIssues {
     const { title, body, updatedAt, openPullRequests } = issue
     if (Date.parse(updatedAt) < Date.parse(ref.sourceUpdatedAt)) throw new Error("GitHub issue data is behind its webhook")
     const result = { title, updatedAt, openPullRequests }
-    if (issue.state === "closed") return { ...result, status: "skipped", reason: "closed" }
-    if (issue.assigned) return { ...result, status: "skipped", reason: "assigned" }
-    if (openPullRequests.length) return { ...result, status: "skipped", reason: "open_pull_request" }
-    if (issue.labels.some(excluded)) {
-      return { ...result, status: "skipped", reason: "excluded_label" }
-    }
+    const skip = ineligible(issue, policy)
+    if (skip) return { ...result, status: "skipped", reason: skip, policyRevision: policy.revision }
     // Only untrusted report text goes to the classifier, never credentials or tools.
     const { status, reason } = await this.classify({ title, body })
-    return { ...result, status, reason }
+    return { ...result, status, reason, digest: status === "candidate" ? reportDigest(issue) : undefined }
   }
 
   // The database queue survives crashes. Polling also covers retries and work
@@ -127,12 +132,24 @@ export class GitHubIssues {
 
   private async drain() {
     while (this.timer) {
-      const job = await this.store.claim()
+      const job = await this.store.githubIssues.claim()
       if (!job) return
       try {
-        await this.store.finish(job, await this.assess(job))
+        const assessment = await this.assess(job)
+        if (assessment.status !== "candidate" || !job.policyRevision || job.policyRevision === "default") {
+          await this.store.githubIssues.finish(job, assessment)
+          continue
+        }
+        // Changing settings while a report waits must never retroactively approve it.
+        await this.store.withDirectoryLock(async tx => {
+          const policy = await issuePolicy(tx, job.repositoryId)
+          const automatic = policy.enabled && policy.autoApprove && policy.revision === job.policyRevision
+          return tx.githubIssues.finish(job, assessment, automatic
+            ? { status: "approved", by: "automatic", at: new Date().toISOString() }
+            : undefined)
+        })
       } catch {
-        await this.store.retry(job)
+        await this.store.githubIssues.retry(job)
       }
     }
   }

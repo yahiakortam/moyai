@@ -2,13 +2,18 @@ import assert from "node:assert/strict"
 import { createHmac } from "node:crypto"
 import { describe, it, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
+import type { IssuePage, IssuePolicy } from "@moyai/shared"
+import { signSessionToken } from "./auth/auth.js"
 import { loadConfig } from "./config.js"
 import { GitHubAccess } from "./github.js"
 import type { IssueSnapshot } from "./github-issues.js"
 import { createServer } from "./index.js"
+import type { IssueClassifier } from "./issue-classifier.js"
 
 const secret = "test-github-issue-secret"
 const timestamp = "2026-12-17T10:00:00Z"
+const admin = "/api/admin/github-issues"
+const repository = `${admin}/91`
 const event = {
   action: "opened",
   repository: { id: 91, full_name: "Example/Project" },
@@ -30,8 +35,8 @@ async function fixture(t: TestContext, env: NodeJS.ProcessEnv = {}) {
     assigned: false, labels: ["bug"], openPullRequests: [],
   }
   const lookup = t.mock.method(github, "readMonitoredIssue", async () => current)
-  const classify = t.mock.fn(async (_input: { title: string; body: string }) => ({
-    status: "candidate" as const, reason: "test_assessment",
+  const classify = t.mock.fn<IssueClassifier>(async () => ({
+    status: "candidate", reason: "test_assessment",
   }))
   const server = await createServer({ config, github, issueClassifier: classify })
   t.after(() => server.close())
@@ -47,15 +52,30 @@ async function fixture(t: TestContext, env: NodeJS.ProcessEnv = {}) {
       },
     })
   }
-  async function result() {
+  async function result(number = 3) {
     for (let i = 0; i < 200; i++) {
-      const row = await inbox.get(91, 3)
+      const row = await inbox.get(91, number)
       if (row?.assessment) return row.assessment
       await delay(10)
     }
-    assert.fail("No assessment saved")
+    assert.fail(`No assessment saved for #${number}`)
   }
-  return { deliver, result, inbox, current, lookup, classify, store: server.store }
+  const { app } = server
+  async function page(): Promise<IssuePage> {
+    const response = await app.inject(`${repository}?offset=0`)
+    assert.equal(response.statusCode, 200, response.body)
+    return response.json()
+  }
+  async function configure(changes: Partial<IssuePolicy>): Promise<IssuePolicy> {
+    const payload = { ...(await page()).policy, ...changes }
+    const response = await app.inject({ method: "PUT", url: repository, payload })
+    assert.equal(response.statusCode, 200, response.body)
+    return response.json().policy
+  }
+  function decide(action: string, revision: string) {
+    return app.inject({ method: "POST", url: `${repository}/3`, payload: { action, revision } })
+  }
+  return { app, deliver, result, page, configure, decide, inbox, current, lookup, classify, store: server.store }
 }
 
 describe("GitHub issue intake", () => {
@@ -92,7 +112,8 @@ describe("GitHub issue intake", () => {
     const labeled = { ...event, action: "labeled", issue: { ...event.issue, labels: [{ name: "triage" }] } }
     const responses = await Promise.all([deliver("first"), deliver("first"), deliver("second", labeled)])
     assert.deepEqual(responses.map(r => r.json().deduplicated).sort(), [false, true, true])
-    const assessment = await result()
+    const { digest, ...assessment } = await result()
+    assert.match(digest ?? "", /^[a-f0-9]{64}$/)
     assert.deepEqual(assessment, {
       title: "CSV failure", updatedAt: timestamp, status: "candidate", reason: "test_assessment", openPullRequests: [],
     })
@@ -146,6 +167,171 @@ describe("GitHub issue intake", () => {
     const saved = await result()
     assert.equal(saved.reason, "unavailable")
     assert.equal(saved.title, "")
+    assert.equal(classify.mock.callCount(), 0)
+  })
+})
+
+describe("GitHub issue review", () => {
+  it("requires an authenticated administrator for every review endpoint", async t => {
+    const { app } = await fixture(t, { MOYAI_AUTH_MODE: "local", MOYAI_SESSION_SECRET: secret })
+    const token = signSessionToken({ id: "user-member", email: "member@example.com", name: "Member", role: "member", teamId: null }, secret)
+    for (const [method, url] of [["GET", admin], ["GET", repository], ["PUT", repository], ["POST", `${repository}/3`]] as const) {
+      assert.equal((await app.inject({ method, url })).statusCode, 401)
+      assert.equal((await app.inject({ method, url, headers: { authorization: `Bearer ${token}` } })).statusCode, 403)
+    }
+  })
+
+  it("keeps policy edits and decisions inside the operator's repository allowlist", async t => {
+    const { app, page, deliver, result, lookup } = await fixture(t)
+    assert.deepEqual((await app.inject(admin)).json().repositories, [{ id: 91, name: "example/project" }])
+    await deliver("listed")
+    await result()
+    const { policy, issues } = await page()
+    const other = `${admin}/92`
+    assert.equal((await app.inject(other)).statusCode, 404)
+    assert.equal((await app.inject({ method: "PUT", url: other, payload: policy })).statusCode, 404)
+    const payload = { action: "approve", revision: issues[0].revision }
+    assert.equal((await app.inject({ method: "POST", url: `${other}/3`, payload })).statusCode, 404)
+    assert.equal(lookup.mock.callCount(), 1)
+    assert.equal((await page()).issues[0].status, "pending")
+  })
+
+  it("validates policy changes, rejects stale writes and pauses new intake", async t => {
+    const { app, configure, page, deliver, lookup } = await fixture(t)
+    const { policy } = await page()
+    const update = (patch: Partial<IssuePolicy>) =>
+      app.inject({ method: "PUT", url: repository, payload: { ...policy, ...patch } })
+    assert.equal((await update({ waitMinutes: -1 })).statusCode, 400)
+    assert.equal((await update({ maxConcurrency: 0 })).statusCode, 400)
+    const saved = await configure({ enabled: false, labels: [" Bug ", "BUG", "docs"], maxConcurrency: 3 })
+    assert.deepEqual(saved.labels, ["bug", "docs"])
+    assert.equal((await update({ autoApprove: true })).statusCode, 409)
+    await deliver("paused")
+    assert.deepEqual(await page(), { policy: saved, issues: [], hasMore: false })
+    assert.equal(lookup.mock.callCount(), 0)
+  })
+
+  it("allows unrelated label changes during manual review, records the decision and never starts a session", async t => {
+    const { page, deliver, result, current, decide, lookup, store } = await fixture(t)
+    await deliver("manual")
+    await result()
+    const { issues: [pending] } = await page()
+    assert.equal(pending.status, "pending")
+    assert.equal(pending.title, "CSV failure")
+    assert.equal("body" in pending, false)
+    assert.equal("digest" in pending, false)
+    current.labels.push("priority:p2")
+    current.updatedAt = "2026-12-17T10:01:00Z"
+    assert.equal((await decide("approve", pending.revision)).statusCode, 200)
+    assert.equal(lookup.mock.callCount(), 2)
+    const { issues: [approved] } = await page()
+    assert.equal(approved.status, "approved")
+    assert.ok(approved.decidedAt && approved.decidedBy)
+    assert.equal((await decide("reject", pending.revision)).statusCode, 409)
+    assert.equal((await decide("cancel", approved.revision)).statusCode, 200)
+    assert.equal((await page()).issues[0].status, "cancelled")
+    assert.deepEqual(await store.listSessions(), [])
+  })
+
+  it("blocks approval when the live issue changed or another contributor claimed it", async t => {
+    // GitHub timestamps only have second precision. The report can change without a new timestamp.
+    for (const change of [
+      { assigned: true }, { body: "New requirements" }, { openPullRequests: [72] },
+      { updatedAt: "2026-12-17T09:59:59Z" },
+    ]) {
+      const { current, page, deliver, result, decide } = await fixture(t)
+      await deliver("before")
+      await result()
+      const { issues: [pending] } = await page()
+      Object.assign(current, change)
+      assert.equal((await decide("approve", pending.revision)).statusCode, 409)
+      assert.notEqual((await page()).issues[0].status, "approved")
+    }
+  })
+
+  it("keeps manual decisions when auto-approval is turned on and applies it only to new candidates", async t => {
+    const { configure, page, deliver, result, decide, store } = await fixture(t)
+    await deliver("manual")
+    await result()
+    await configure({ autoApprove: true })
+    const { issues: [pending] } = await page()
+    assert.equal(pending.status, "pending")
+    assert.equal((await decide("reject", pending.revision)).statusCode, 200)
+    await deliver("new", { ...event, issue: { ...event.issue, id: event.issue.id + 1, number: 4 } })
+    await result(4)
+    const { issues } = await page()
+    assert.equal(issues.find(i => i.number === 3)?.status, "rejected")
+    assert.equal(issues.find(i => i.number === 4)?.status, "approved")
+    assert.deepEqual(await store.listSessions(), [])
+  })
+
+  it("requires manual approval if the policy changed during classification, even when auto-approval stays on", async t => {
+    const { configure, page, deliver, result, classify } = await fixture(t)
+    await configure({ autoApprove: true })
+    classify.mock.mockImplementation(async () => {
+      await configure({ maxConcurrency: 2 })
+      return { status: "candidate", reason: "test_assessment" }
+    })
+    await deliver("policy-race")
+    await result()
+    const { issues, policy } = await page()
+    assert.equal(policy.autoApprove, true)
+    assert.equal(policy.maxConcurrency, 2)
+    assert.equal(issues[0].status, "pending")
+  })
+
+  it("checks live labels before auto-approval, including changes that affect label eligibility", async t => {
+    const { current, configure, page, deliver, result, classify } = await fixture(t)
+    await configure({ labels: ["Bug", "triage"], autoApprove: true })
+    async function changeLabels(id: string, labels: string[]) {
+      current.labels = labels
+      await deliver(id, { ...event, action: "labeled", issue: { ...event.issue, labels: labels.map(name => ({ name })) } })
+      await result()
+      return (await page()).issues[0].status
+    }
+    assert.equal(await changeLabels("missing", ["docs"]), "skipped")
+    assert.equal(classify.mock.callCount(), 0)
+    assert.equal(await changeLabels("matching", ["docs", "TRIAGE"]), "approved")
+    assert.equal(await changeLabels("excluded", ["docs", "TRIAGE", "security"]), "skipped")
+    assert.equal(classify.mock.callCount(), 1)
+  })
+
+  it("rechecks matching labels after a policy change between receipt and assessment", async t => {
+    const { current, configure, inbox, deliver, result } = await fixture(t)
+    current.labels = []
+    const enqueue = inbox.enqueue.bind(inbox)
+    t.mock.method(inbox, "enqueue", async (...args: Parameters<typeof enqueue>) => {
+      await configure({ labels: ["bug"] })
+      return enqueue(...args)
+    }, { times: 1 })
+    await deliver("original", { ...event, issue: { ...event.issue, labels: [] } })
+    assert.equal((await result()).reason, "label_mismatch")
+    current.labels = ["bug"]
+    assert.equal((await deliver("labeled", { ...event, action: "labeled" })).json().deduplicated, false)
+    assert.equal((await result()).status, "candidate")
+  })
+
+  it("keeps incomplete reports out of both automatic and manual approvals", async t => {
+    const { configure, page, deliver, result, decide, classify } = await fixture(t)
+    classify.mock.mockImplementation(async () => ({ status: "needs_info", reason: "missing_reproduction" }))
+    await configure({ autoApprove: true })
+    await deliver("incomplete")
+    await result()
+    const { issues: [incomplete] } = await page()
+    assert.equal(incomplete.status, "needs_info")
+    assert.equal((await decide("approve", incomplete.revision)).statusCode, 409)
+    assert.equal((await page()).issues[0].status, "needs_info")
+  })
+
+  it("lets admins cancel during the waiting period before any GitHub read or classification", async t => {
+    const { configure, page, deliver, decide, lookup, classify } = await fixture(t)
+    await configure({ waitMinutes: 10, autoApprove: true })
+    await deliver("delayed")
+    const { issues: [waiting] } = await page()
+    assert.equal(waiting.status, "waiting")
+    assert.equal((await decide("cancel", waiting.revision)).statusCode, 200)
+    assert.equal((await page()).issues[0].status, "cancelled")
+    assert.equal(lookup.mock.callCount(), 0)
     assert.equal(classify.mock.callCount(), 0)
   })
 })

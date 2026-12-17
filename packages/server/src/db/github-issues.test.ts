@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto"
 import { test } from "node:test"
 import pg from "pg"
 import type { IssueAssessment } from "../github-issues.js"
+import { issuePolicy, savePolicy } from "../issue-policy.js"
 import { MemoryStore, PostgresStore } from "./store.js"
 
 const ref = { repository: "org/repo", repositoryId: 27, number: 4, installationId: 51, issueId: 119 }
@@ -56,6 +57,16 @@ for (const backend of ["memory", "postgres"]) {
     assert.equal(await inbox.enqueue(ref, "github:e", "a", "2026-01-01T00:00:01Z"), false)
     assert.deepEqual(await get(), { status: "candidate", assessment })
     assert.equal(await inbox.claim(), undefined)
+    if (pool) {
+      // Simulate an upgrade from an assessment with no report digest.
+      await store.init()
+      const legacy = await inbox.claim()
+      assert.ok(legacy)
+      assert.equal(legacy.policyRevision, null)
+      await inbox.finish(legacy, { ...assessment, digest: "verified" })
+      await store.init()
+      assert.equal(await inbox.claim(), undefined)
+    }
 
     const later = "2026-01-01T00:00:03Z"
     assert.equal(await inbox.enqueue(ref, "github:f", "new", later), true)
@@ -74,6 +85,39 @@ for (const backend of ["memory", "postgres"]) {
     assert.deepEqual(await get(), { status: "failed", assessment: null })
     assert.equal(await inbox.claim(), undefined)
     assert.ok(await inbox.enqueue(ref, "github:g", "fixed", later))
-    assert.equal((await inbox.claim())?.attempts, 1)
+    const active = await inbox.claim()
+    assert.equal(active?.attempts, 1)
+    const list = (offset = 0) => inbox.reviews(ref.repositoryId, ref.repository, offset)
+    const [pending] = await list()
+    const cancelled = { by: "admin", at: later, status: "cancelled" } as const
+    assert.equal(await replica.decide(ref.repositoryId, ref.number, pending.revision, cancelled), true)
+    assert.equal(await inbox.finish(active!, assessment), false)
+    assert.deepEqual((await list())[0].decision, cancelled)
+
+    const defaults = await issuePolicy(store, ref.repositoryId)
+    const input = { ...defaults, autoApprove: true, waitMinutes: 1 }
+    const saves = await Promise.all([savePolicy(store, ref.repositoryId, input), savePolicy(store, ref.repositoryId, input)])
+    assert.equal(saves.filter(Boolean).length, 1)
+    const policy = await issuePolicy(store, ref.repositoryId)
+    assert.ok(await inbox.enqueue(ref, "github:h", "after-cancel", later, policy))
+    assert.equal((await list())[0].decision, null)
+    assert.equal(await replica.claim(), undefined)
+    if (pool) await pool.query("UPDATE github_issues SET review_after = now(), available_at = now()")
+    else t.mock.timers.tick(60_000)
+    const delayed = await replica.claim()
+    assert.equal(delayed?.policyRevision, policy.revision)
+    const approved = { by: "automatic", at: later, status: "approved" } as const
+    assert.ok(await store.withDirectoryLock(tx => tx.githubIssues.finish(delayed!, assessment, approved)))
+    const [decided] = await list()
+    assert.deepEqual(decided.decision, approved)
+    assert.equal(await inbox.decide(ref.repositoryId, ref.number, pending.revision, cancelled), false)
+    const results = await Promise.all([inbox, replica].map(db => db.decide(ref.repositoryId, ref.number, decided.revision, cancelled)))
+    assert.equal(results.filter(Boolean).length, 1)
+    assert.deepEqual(await inbox.reviews(ref.repositoryId, "org/renamed", 0), [])
+    for (let number = 5; number <= 30; number++) {
+      await inbox.enqueue({ ...ref, number }, "github:page-" + number, "next", later)
+    }
+    assert.equal((await list()).length, 26)
+    assert.deepEqual((await list(25)).map(row => row.ref.number), [5, 4])
   })
 }

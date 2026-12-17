@@ -1,10 +1,11 @@
 import React from "react"
 import type { Automation, Bot } from "@moyai/shared"
-import { CalendarClock, Check, Loader2, Pause, Pencil, Play, Plus, Search, Slack, Webhook } from "lucide-react"
+import { CalendarClock, Check, CircleDot, Loader2, Pause, Pencil, Play, Plus, Search, Slack, Webhook } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import { SearchSelect } from "./SearchSelect"
+import { GitHubIssuesPanel } from "./GitHubIssuesPanel"
 import "./automations.css"
 
 type Trigger = "schedule" | "slack" | "webhook"
@@ -47,13 +48,15 @@ function initialSchedule(auto?: Automation) {
   return { frequency: auto ? "custom" as Frequency : "weekdays" as Frequency, time: "09:00", day: "1" }
 }
 
-export function AutomationsPanel({ onOpenSession, initialTrigger, onInitialTriggerConsumed, onNavigateIntegrations }: {
+export function AutomationsPanel({ admin, onOpenSession, initialTrigger, onInitialTriggerConsumed, onNavigateIntegrations }: {
+  admin: boolean
   onOpenSession: (id: string) => void
   initialTrigger?: "slack" | "webhook"
   onInitialTriggerConsumed?: () => void
   onNavigateIntegrations?: () => void
 }) {
   const [items, setItems] = React.useState<Automation[]>([])
+  const [issuesOpen, setIssuesOpen] = React.useState(false)
   const [bots, setBots] = React.useState<Bot[]>([])
   const [timezone, setTimezone] = React.useState("")
   const [nextRuns, setNextRuns] = React.useState<Record<string, string | null>>({})
@@ -189,9 +192,12 @@ export function AutomationsPanel({ onOpenSession, initialTrigger, onInitialTrigg
     botOptions.push({ value: botId, label: "Unavailable bot", disabled: true })
   }
 
+  if (admin && issuesOpen) return <GitHubIssuesPanel onBack={() => setIssuesOpen(false)} />
+
   return <div className="management-panel">
     <div className="panel-content">
       <PanelHeader title="Automations">
+        {admin && <Button variant="outline" onClick={() => setIssuesOpen(true)}><CircleDot />GitHub issues</Button>}
         <Button onClick={() => openEditor()}><Plus />New automation</Button>
       </PanelHeader>
       {error && <ErrorNotice>{error}<Button variant="ghost" onClick={() => void load()}>Refresh</Button></ErrorNotice>}

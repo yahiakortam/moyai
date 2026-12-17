@@ -36,7 +36,7 @@ Restrict access to Moyai and grant the app only the repositories and permissions
 
 ## Monitor GitHub issues (optional)
 
-Monitoring is off by default. It records a private assessment only. It does not assign issues, post comments, create sessions or open pull requests.
+Monitoring is off by default. It records private assessments and review decisions. It does not assign issues, post comments, create sessions or open pull requests.
 
 1. On the installed app, grant at least **Issues: Read** and **Pull requests: Read**, approve any permission changes, and subscribe to **Issues**. Set the webhook URL to your public Moyai URL plus `/hooks/github` and select JSON delivery.
 2. Use the same webhook secret in GitHub and `GITHUB_WEBHOOK_SECRET`, even in development. In Helm set `hooks.githubWebhookSecretExistingSecret` to a Secret containing that key.
@@ -46,15 +46,27 @@ GitHub delivers new events only. Moyai queues issue opens, edits, assignments, l
 
 The worker checks the active installation, current issue, assignees and open PR links or cross-references in the same repository. Closed, assigned, unavailable and already referenced reports are skipped, as are issues labeled `duplicate`, `invalid`, `wontfix` or `security`. A deterministic mock looks for reproduction details and returns `candidate` or `needs_info`. No model key is needed. An assessment is a snapshot. A PR linked later may not emit an issue event.
 
-To inspect results as a database operator:
+### Review issues in Moyai
+
+Open **Automations → GitHub issues** as a Moyai admin. Choose an authorized repository, then open **Monitoring settings**. Only the deployment operator can add repositories to the list. All Moyai admins can see saved issue titles and decisions for listed repositories, including private repositories. Use authenticated deployments for real repositories. Development mode grants admin access by default.
+
+- **Monitor GitHub issues** starts enabled for repositories explicitly listed by the operator. Pausing ignores new events and blocks approvals. There is no backfill when monitoring resumes.
+- **Eligible labels** accepts one label per line. A match on any listed label qualifies, ignoring case. Leave it empty to accept reports without labels. Excluded labels always win.
+- **Wait before checks** delays assessment of new or materially changed reports by up to seven days. For example, set 30 minutes to give contributors time to claim a report. Cancel a waiting assessment to stop it.
+- **Auto-approve investigations** defaults to off. Turning it on never approves existing candidates. Automatic decisions require a passing assessment under the same settings that accepted the event. A changed policy during the wait requires manual review for eligible reports.
+- **Max concurrent tasks** stores a future task limit only. No tasks run as a result of these decisions.
+
+Use **Refresh** to reload saved results. Follow an issue link to read the original report. **Approve** checks the current report text, eligibility and GitHub App access again. **Reject** declines a candidate, and **Cancel** withdraws an approval. These decisions use the Moyai admin identity and do not establish personal GitHub write permission. A material issue update replaces the previous assessment and decision. Candidates from older deployments without a report digest are rechecked before review.
+
+### Inspect the queue in PostgreSQL
 
 ```sql
-SELECT repository_id, issue_number, attempts, assessment->>'status' AS status,
+SELECT repository_id, issue_number, attempts, assessment->>'status' AS status, decision->>'status' AS decision,
        assessment->>'reason' AS reason, assessment->'openPullRequests' AS prs
 FROM github_issues ORDER BY source_updated_at DESC LIMIT 20;
 ```
 
-The database stores identifiers, a fingerprint and the latest assessment (including the issue title), without the issue body. A missing assessment with a non-null `available_at` means pending or leased work. Failed lookups, including incomplete reference pages, retry up to five attempts. If both fields are null, check app access and GitHub availability. A new material change queues another evaluation.
+The database stores identifiers, fingerprints, the latest assessment (including the issue title) and the current decision with its actor and time. It omits the issue body. A missing assessment with a non-null `available_at` means pending or leased work. Failed lookups, including incomplete reference pages, retry up to five attempts. If assessment, decision and `available_at` are all null, check app access and GitHub availability. A new material change queues another evaluation.
 
 ## Inbound triggers behind an identity proxy
 

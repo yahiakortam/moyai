@@ -506,6 +506,16 @@ CREATE TABLE IF NOT EXISTS schedule_changes (
   PRIMARY KEY (repository_id, issue_number)
 )`,
 `CREATE INDEX IF NOT EXISTS github_issues_available ON github_issues (available_at) WHERE available_at IS NOT NULL`,
+`ALTER TABLE github_issues ADD COLUMN IF NOT EXISTS review_revision UUID NOT NULL DEFAULT gen_random_uuid(),
+  ADD COLUMN IF NOT EXISTS decision JSONB, ADD COLUMN IF NOT EXISTS policy_revision TEXT,
+  ADD COLUMN IF NOT EXISTS review_after TIMESTAMPTZ`,
+// Older candidate assessments cannot prove which report was reviewed. Recheck
+// them once without inheriting any automatic approval policy.
+`UPDATE github_issues SET available_at = now(), attempts = 0, assessment = NULL,
+  review_revision = gen_random_uuid(), policy_revision = NULL
+  WHERE assessment->>'status' = 'candidate' AND assessment->>'digest' IS NULL
+    AND decision IS NULL AND available_at IS NULL`,
+`CREATE INDEX IF NOT EXISTS github_issues_recent ON github_issues (repository_id, source_updated_at DESC, issue_number DESC)`,
 `CREATE TABLE IF NOT EXISTS session_pull_requests (
   repository TEXT NOT NULL,
   pr_number INTEGER NOT NULL,
