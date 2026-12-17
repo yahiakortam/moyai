@@ -7,7 +7,7 @@
 3. If the app is already installed in your GitHub organization, Moyai detects it when you save credentials or refresh GitHub access. Otherwise, choose **Install GitHub App**. On GitHub, select the organization and choose **All repositories** or **Only select repositories**. Authorize the app if prompted so Moyai can verify the installation. If GitHub offers **Request** instead of **Install**, an organization owner must approve it.
 4. Moyai returns you to **Settings > GitHub** and shows the connected organization. Choose **Connect another organization** to repeat the installation for another organization. Use **Update credentials** if you rotate the client secret or private key for the same app.
 
-Moyai never creates a GitHub App. It verifies your existing app and saves its credentials encrypted in the existing database. The app needs Metadata read and Contents read, plus Contents write and Pull requests write if agents need to push and open pull requests. Moyai does not use the app's webhooks. The flow supports GitHub.com organizations, not personal repository installations or GitHub Enterprise Server.
+Moyai never creates a GitHub App. It verifies your existing app and saves its credentials encrypted in the existing database. The app needs Metadata read and Contents read, plus Contents write and Pull requests write if agents need to push and open pull requests. Basic checkout and publication work without webhooks. PR review events and optional issue monitoring use `/hooks/github`. The flow supports GitHub.com organizations, not personal repository installations or GitHub Enterprise Server.
 
 Use the deployment's existing database, secure browser authentication, and public URL. Credentials are encrypted using the existing deployment session secret (or the existing proxy secret in proxy mode). In development with an in-memory store, connections last only as long as the server process. Use a GitHub organization owner or an account allowed by that organization's GitHub App installation policy.
 
@@ -34,9 +34,32 @@ Leave the Helm `github` values empty to configure your existing app in Settings.
 
 Restrict access to Moyai and grant the app only the repositories and permissions that unlinked sessions should be able to use. Those sessions share the installation's access; they do not inherit the requester's personal GitHub permissions. For legacy shared organization access, use `MOYAI_AUTH_MODE=proxy` and an organization-restricted identity proxy.
 
+## Monitor GitHub issues (optional)
+
+Monitoring is off by default. It records a private assessment only. It does not assign issues, post comments, create sessions or open pull requests.
+
+1. On the installed app, grant at least **Issues: Read** and **Pull requests: Read**, approve any permission changes, and subscribe to **Issues**. Set the webhook URL to your public Moyai URL plus `/hooks/github` and select JSON delivery.
+2. Use the same webhook secret in GitHub and `GITHUB_WEBHOOK_SECRET`, even in development. In Helm set `hooks.githubWebhookSecretExistingSecret` to a Secret containing that key.
+3. Run `gh api repos/Example/project --jq .id` for each repository. Set `MOYAI_GITHUB_ISSUE_REPOSITORIES=Example/project@12345` (comma-separated for multiple repositories), or `github.issueRepositories: ["Example/project@12345"]` in Helm. Use the same list on all replicas. Update it after renames. A new repository at an old name needs its own ID.
+
+GitHub delivers new events only. Moyai queues issue opens, edits, assignments, label changes, closures, reopens, transfers and deletions. Repeated deliveries and changes that do not affect eligibility or report content are ignored. If delivery fails before acceptance, request redelivery in GitHub. Use PostgreSQL for durable processing. Development memory storage loses records on restart.
+
+The worker checks the active installation, current issue, assignees and open PR links or cross-references in the same repository. Closed, assigned, unavailable and already referenced reports are skipped, as are issues labeled `duplicate`, `invalid`, `wontfix` or `security`. A deterministic mock looks for reproduction details and returns `candidate` or `needs_info`. No model key is needed. An assessment is a snapshot. A PR linked later may not emit an issue event.
+
+To inspect results as a database operator:
+
+```sql
+SELECT repository_id, issue_number, attempts, assessment->>'status' AS status,
+       assessment->>'reason' AS reason, assessment->'openPullRequests' AS prs
+FROM github_issues ORDER BY source_updated_at DESC LIMIT 20;
+```
+
+The database stores identifiers, a fingerprint and the latest assessment (including the issue title), without the issue body. A missing assessment with a non-null `available_at` means pending or leased work. Failed lookups, including incomplete reference pages, retry up to five attempts. If both fields are null, check app access and GitHub availability. A new material change queues another evaluation.
+
 ## Inbound triggers behind an identity proxy
 
 Event providers do not have a browser identity. Expose only the hook paths you use outside interactive proxy authentication, and leave Moyai's request verification enabled.
 
 - The [Slack workspace bot](../README.md#slack-workspace-bot) uses `/hooks/slack/events` and verifies Slack's signature with the signing secret saved in **Settings → Slack**. The separate `/hooks/slack` automation trigger uses `SLACK_SIGNING_SECRET` if enabled. Both check the original body, request timestamp, and signed URL-verification challenges.
 - The generic `/hooks/webhook` automation trigger uses `MOYAI_WEBHOOK_SECRET`. Pass the secret as a bearer credential, not in a URL or browser code.
+- `/hooks/github` verifies the GitHub App signature with `GITHUB_WEBHOOK_SECRET`.

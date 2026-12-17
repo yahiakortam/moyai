@@ -4,6 +4,7 @@ import type { GitHubRepository, GitHubStatus, OpenSessionPullRequest } from "@mo
 import type { AppConfig } from "./config.js"
 import { MemoryStore, type Store } from "./db/store.js"
 import { GitHubAccessError, GitHubConnections, githubDeploymentSecret, needsTokenRefresh, type AppKey, type Install } from "./github-connections.js"
+import type { IssueRef, IssueSnapshot } from "./github-issues.js"
 import { usesDirectory, type AuthUser } from "./auth/auth.js"
 import { isActiveDirectoryUser } from "./auth/accounts.js"
 import { withSpan } from "./telemetry.js"
@@ -24,6 +25,64 @@ const UserRepoSchema = z.object({
   default_branch: z.string(),
   private: z.boolean(),
   archived: z.boolean(),
+})
+
+// GitHub links and timeline mentions are distinct. A truncated page must never
+// turn "we couldn't check every reference" into "there's no existing work".
+const monitoredIssueQuery = `query MonitoredIssue($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    fullDatabaseId nameWithOwner isArchived
+    issue(number: $number) {
+      fullDatabaseId number title body state updatedAt
+      assignees(first: 1) { totalCount }
+      labels(first: 100) { nodes { name } pageInfo { hasNextPage } }
+      closedByPullRequestsReferences(first: 100) {
+        nodes { number state repository { nameWithOwner } }
+        pageInfo { hasNextPage }
+      }
+      timelineItems(first: 100, itemTypes: [CROSS_REFERENCED_EVENT]) {
+        nodes {
+          ... on CrossReferencedEvent {
+            source { __typename ... on PullRequest { number state repository { nameWithOwner } } }
+          }
+        }
+        pageInfo { hasNextPage }
+      }
+    }
+  }
+}`
+const pullRequestRef = z.object({
+  number: z.number().int().positive(),
+  state: z.enum(["OPEN", "CLOSED", "MERGED"]),
+  repository: z.object({ nameWithOwner: z.string() }),
+})
+const completePage = z.object({ hasNextPage: z.literal(false) })
+const monitoredIssueResult = z.object({
+  errors: z.undefined(),
+  data: z.object({
+    repository: z.object({
+      fullDatabaseId: z.string().regex(/^\d+$/),
+      nameWithOwner: z.string(),
+      isArchived: z.boolean(),
+      issue: z.object({
+        fullDatabaseId: z.string().regex(/^\d+$/),
+        number: z.number().int().positive(),
+        title: z.string(), body: z.string(), state: z.enum(["OPEN", "CLOSED"]), updatedAt: z.string().datetime(),
+        assignees: z.object({ totalCount: z.number().int().nonnegative() }),
+        labels: z.object({ nodes: z.array(z.object({ name: z.string() })), pageInfo: completePage }),
+        closedByPullRequestsReferences: z.object({ nodes: z.array(pullRequestRef), pageInfo: completePage }),
+        timelineItems: z.object({
+          pageInfo: completePage,
+          nodes: z.array(z.object({
+            source: z.discriminatedUnion("__typename", [
+              z.object({ __typename: z.literal("Issue") }),
+              pullRequestRef.extend({ __typename: z.literal("PullRequest") }),
+            ]),
+          })),
+        }),
+      }).nullable(),
+    }).nullable(),
+  }),
 })
 
 const InstallationSchema = z.object({
@@ -289,6 +348,68 @@ export class GitHubAccess {
     return { organization: scopeLabel, repositories }
   }
 
+  private async repositoryInstallation(app: AppKey, repoPath: string, owner: string, connected?: Install[]) {
+    const installed = await this.request(`${repoPath}/installation`, this.appJwt(app))
+    if (!installed.ok) throw await pullRequestLookupError(installed)
+    const installation = InstallationSchema.safeParse(await this.readJson(installed))
+    if (!installation.success || installation.data.suspended_at ||
+        String(installation.data.app_id) !== app.id ||
+        installation.data.account.login.toLowerCase() !== owner.toLowerCase() ||
+        (!this.connections.legacyApp && !connected?.some(item => item.id === installation.data.id))) {
+      throw pullRequestError(404)
+    }
+    return installation.data
+  }
+
+  /** Only the installed app can read monitored issues. Never fall back to a user's OAuth grant. */
+  async readMonitoredIssue(ref: IssueRef): Promise<IssueSnapshot | null> {
+    const [owner, name] = ref.repository.split("/")
+    if (!owner || !name || !this.matchesOrganization(owner)) return null
+    const settings = await this.connections.settings()
+    const app = this.connections.app(settings)
+    if (!app) return null
+    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`
+    let installation: Installation
+    try {
+      installation = await this.repositoryInstallation(app, path, owner, settings?.installations)
+    } catch (error) {
+      if (error instanceof GitHubAccessError && [403, 404].includes(error.statusCode)) return null
+      throw error
+    }
+    if (installation.id !== ref.installationId || permission(installation.permissions.issues) === "none" ||
+        permission(installation.permissions.pull_requests) === "none") return null
+    const token = await this.createInstallationToken(app, installation.id, {
+      repository_ids: [ref.repositoryId], permissions: { issues: "read", pull_requests: "read" },
+    })
+    const response = await this.request("/graphql", token, "POST", JSON.stringify({
+      query: monitoredIssueQuery, variables: { owner, name, number: ref.number },
+    }))
+    if (!response.ok) throw await pullRequestLookupError(response)
+    const data = await this.readJson(response)
+    const parsed = monitoredIssueResult.safeParse(data)
+    if (!parsed.success) {
+      if (z.object({ errors: z.array(z.object({ type: z.enum(["NOT_FOUND", "FORBIDDEN"]) })).nonempty() }).safeParse(data).success) return null
+      throw new GitHubAccessError("GitHub returned an incomplete issue or pull request lookup.")
+    }
+    const repo = parsed.data.data.repository
+    const issue = repo?.issue
+    if (!repo || repo.isArchived || repo.fullDatabaseId !== String(ref.repositoryId) ||
+        repo.nameWithOwner.toLowerCase() !== ref.repository.toLowerCase() ||
+        !issue || issue.number !== ref.number || issue.fullDatabaseId !== String(ref.issueId)) return null
+    const open = new Set<number>()
+    const check = (pr: z.infer<typeof pullRequestRef>) => {
+      if (pr.state === "OPEN" && pr.repository.nameWithOwner.toLowerCase() === ref.repository.toLowerCase()) open.add(pr.number)
+    }
+    for (const pr of issue.closedByPullRequestsReferences.nodes) check(pr)
+    for (const { source } of issue.timelineItems.nodes) if (source.__typename === "PullRequest") check(source)
+    return {
+      title: issue.title, body: issue.body, updatedAt: issue.updatedAt,
+      state: issue.state === "OPEN" ? "open" : "closed",
+      labels: issue.labels.nodes.map(label => label.name),
+      assigned: issue.assignees.totalCount > 0, openPullRequests: [...open].sort((a, b) => a - b),
+    }
+  }
+
   private async sessionPullRequestAccess(userId: string, repository: string, write: boolean) {
     const settings = await this.connections.settings()
     const link = await this.connections.token(userId, this.connections.client(settings))
@@ -300,21 +421,13 @@ export class GitHubAccess {
       throw new GitHubAccessError("This repository is outside the configured GitHub organization.", 403)
     }
     const installationToken = async () => {
-      const installed = await this.request(`${repoPath}/installation`, this.appJwt(app!))
-      if (!installed.ok) throw await pullRequestLookupError(installed)
-      const installation = InstallationSchema.safeParse(await this.readJson(installed))
-      if (!installation.success || installation.data.suspended_at ||
-          String(installation.data.app_id) !== app!.id ||
-          installation.data.account.login.toLowerCase() !== owner!.toLowerCase() ||
-          (!this.connections.legacyApp && !settings?.installations.some(item => item.id === installation.data.id))) {
-        throw pullRequestError(404)
-      }
-      if (write && (permission(installation.data.permissions.contents) !== "write" ||
-          permission(installation.data.permissions.pull_requests) !== "write")) {
+      const installation = await this.repositoryInstallation(app!, repoPath, owner!, settings?.installations)
+      if (write && (permission(installation.permissions.contents) !== "write" ||
+          permission(installation.permissions.pull_requests) !== "write")) {
         throw new GitHubAccessError("The GitHub App needs Contents and Pull requests write access for this repository.", 403)
       }
-      if (!write && permission(installation.data.permissions.pull_requests) === "none") throw pullRequestError(403)
-      return this.createInstallationToken(app!, installation.data.id, {
+      if (!write && permission(installation.permissions.pull_requests) === "none") throw pullRequestError(403)
+      return this.createInstallationToken(app!, installation.id, {
         repositories: [name!], permissions: write ? { contents: "write", pull_requests: "write" } : { pull_requests: "read" },
       })
     }

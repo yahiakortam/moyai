@@ -492,6 +492,20 @@ CREATE TABLE IF NOT EXISTS schedule_changes (
   provider TEXT NOT NULL,
   received_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
+`CREATE TABLE IF NOT EXISTS github_issues (
+  repository_id BIGINT NOT NULL,
+  issue_number INTEGER NOT NULL,
+  ref JSONB NOT NULL,
+  fingerprint TEXT NOT NULL,
+  source_updated_at TIMESTAMPTZ NOT NULL,
+  queued_by TEXT NOT NULL,
+  available_at TIMESTAMPTZ DEFAULT NOW(),
+  claim UUID,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  assessment JSONB,
+  PRIMARY KEY (repository_id, issue_number)
+)`,
+`CREATE INDEX IF NOT EXISTS github_issues_available ON github_issues (available_at) WHERE available_at IS NOT NULL`,
 `CREATE TABLE IF NOT EXISTS session_pull_requests (
   repository TEXT NOT NULL,
   pr_number INTEGER NOT NULL,

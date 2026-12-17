@@ -45,6 +45,8 @@ import { registerSlackFiles } from "./slack/files.js"
 import { registerSlackTools } from "./slack/tools.js"
 import { SlackWorkspace } from "./slack/workspace.js"
 import { GitHubAccess } from "./github.js"
+import { GitHubIssues } from "./github-issues.js"
+import { mockIssueClassifier, type IssueClassifier } from "./issue-classifier.js"
 import { registerGitHubHook, registerGitHubRoutes } from "./routes/github.js"
 import { createWorkloadIdentity } from "./auth/workload-identity.js"
 import { registerWorkloadIdentityRoutes } from "./routes/workload-identity.js"
@@ -59,6 +61,7 @@ export interface ServerDeps {
   sandboxes?: SandboxProvider
   storage?: CheckpointStorage
   github?: GitHubAccess
+  issueClassifier?: IssueClassifier
 }
 
 export interface MoyaiServer {
@@ -256,7 +259,14 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     app.addHook("onClose", async () => slack.close())
   }
   registerGitHubRoutes(app, config, github)
-  registerGitHubHook(app, config, store, orchestrator.pullRequestReviews)
+  const issues = config.githubIssueRepositories.length
+    ? new GitHubIssues(config.githubIssueRepositories, store.githubIssues, github, deps.issueClassifier ?? mockIssueClassifier)
+    : undefined
+  if (issues) {
+    app.addHook("onReady", async () => issues.start())
+    app.addHook("onClose", async () => issues.stop())
+  }
+  registerGitHubHook(app, config, store, orchestrator.pullRequestReviews, issues)
   registerWorkloadIdentityRoutes(app, config, workloadIdentity)
   // PR wakes queued behind busy sessions survive restarts; re-arm their delivery watchers.
   app.addHook("onReady", async () => {

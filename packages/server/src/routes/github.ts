@@ -6,6 +6,7 @@ import type { Store } from "../db/store.js"
 import type { PullRequestReviewLoop } from "../runtime/pr-review-loop.js"
 import { applicationOrigin, getRequestUser } from "../auth/auth.js"
 import { GitHubAccessError, type GitHubAccess } from "../github.js"
+import type { GitHubIssues } from "../github-issues.js"
 import { equalSecret, hookVerificationRequired } from "./integrations.js"
 
 function requestOrigin(request: FastifyRequest, config: AppConfig): string {
@@ -134,8 +135,10 @@ function verifyGitHubSignature(rawBody: Buffer | undefined, signature: unknown, 
   return equalSecret(signature, `sha256=${createHmac("sha256", secret).update(rawBody).digest("hex")}`)
 }
 
-/** GitHub App webhook feeding the pull request review loop (POST /hooks/github). */
-export function registerGitHubHook(app: FastifyInstance, config: AppConfig, store: Store, reviews: PullRequestReviewLoop): void {
+/** GitHub App webhook shared by PR reviews and opt-in issue monitoring. */
+export function registerGitHubHook(
+  app: FastifyInstance, config: AppConfig, store: Store, reviews: PullRequestReviewLoop, issues?: GitHubIssues,
+): void {
   // Keep raw-body parsing local to this hook; all other API routes retain Fastify's parser.
   app.register(async (hooks) => {
     const rawBodies = new WeakMap<FastifyRequest, Buffer>()
@@ -158,6 +161,23 @@ export function registerGitHubHook(app: FastifyInstance, config: AppConfig, stor
       const body = request.body
       if (typeof event !== "string" || !event || body === null || typeof body !== "object" || Array.isArray(body)) {
         return reply.status(400).send({ error: "Expected a GitHub webhook event with a JSON object payload." })
+      }
+      if (event === "issues") {
+        if (!issues) return { ok: true, handled: false }
+        // Even local issue monitors require a signed event and stable delivery ID.
+        if (!secret) return reply.code(503).send({ error: "GitHub issue monitoring requires a webhook secret." })
+        const deliveryId = request.headers["x-github-delivery"]
+        if (typeof deliveryId !== "string" || !/^[\w-]{1,128}$/.test(deliveryId)) {
+          return reply.code(400).send({ error: "Expected a GitHub delivery ID." })
+        }
+        // Issue receipts must be stored atomically with the work, not claimed up front.
+        try {
+          const result = await issues.receive(body as Record<string, unknown>, `github:${deliveryId}`)
+          return { ok: true, deliveryId, ...result }
+        } catch (error) {
+          if (error instanceof z.ZodError) return reply.code(400).send({ error: "Invalid GitHub issue event." })
+          return reply.code(503).send({ error: "Could not queue GitHub issue. Request redelivery." })
+        }
       }
       const deliveryId = String(request.headers["x-github-delivery"] ?? randomUUID())
       const deliveryKey = `github:${deliveryId}`

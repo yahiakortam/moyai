@@ -29,6 +29,77 @@ const installation = { id: 17, app_id: 42, account: { login: "Example", type: "O
 const repository = (id: number) => ({ id, name: `repo-${id}`, owner: { login: "Example" }, description: "Project code", default_branch: "main", private: true, archived: false })
 const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } })
 
+describe("monitored issues", () => {
+  const ref = { repository: "Example/project", repositoryId: 91, installationId: 17, number: 7, issueId: 7075072107 }
+  const installed = { ...installation, permissions: { ...installation.permissions, issues: "write" } }
+  const pr = (number: number, state = "OPEN", nameWithOwner = "example/project") =>
+    ({ __typename: "PullRequest", repository: { nameWithOwner }, number, state })
+  const pageInfo = { hasNextPage: false }
+  const issue = {
+    fullDatabaseId: String(ref.issueId), number: 7, title: "Export failed", body: "More details", state: "OPEN",
+    updatedAt: new Date(now).toISOString(), assignees: { totalCount: 1 },
+    labels: { nodes: [{ name: "bug" }], pageInfo },
+    closedByPullRequestsReferences: { nodes: [pr(19), pr(24)], pageInfo },
+    timelineItems: {
+      nodes: [pr(19), pr(3), pr(4, "MERGED"), pr(5, "CLOSED"), pr(7, "OPEN", "Elsewhere/project"),
+        { __typename: "Issue" }].map(source => ({ source })), pageInfo,
+    },
+  }
+  const repo = { fullDatabaseId: "91", nameWithOwner: ref.repository, isArchived: false, issue }
+  function access(result: unknown, details: unknown = installed) {
+    const calls: string[] = []
+    const github = new GitHubAccess(config, async (input, init) => {
+      const { pathname } = new URL(String(input))
+      calls.push(pathname)
+      switch (pathname) {
+        case "/repos/Example/project/installation": return json(details)
+        case "/app/installations/17/access_tokens":
+          assert.deepEqual(JSON.parse(String(init?.body)), {
+            repository_ids: [91], permissions: { issues: "read", pull_requests: "read" },
+          })
+          return json({ token: "issue-token", expires_at: new Date(now + 3600000).toISOString() }, 201)
+        case "/graphql":
+          assert.equal(new Headers(init?.headers).get("authorization"), "Bearer issue-token")
+          assert.deepEqual(JSON.parse(String(init?.body)).variables, { owner: "Example", name: "project", number: 7 })
+          return json(result)
+        default: throw new Error("Unexpected GitHub request")
+      }
+    }, () => now)
+    return { github, calls }
+  }
+
+  it("reads the live issue with a scoped grant and merges linked and mentioned open PRs", async () => {
+    const { github } = access({ data: { repository: repo } })
+    assert.deepEqual(await github.readMonitoredIssue(ref), {
+      title: issue.title, body: issue.body, state: "open", updatedAt: issue.updatedAt, assigned: true, labels: ["bug"], openPullRequests: [3, 19, 24],
+    })
+  })
+
+  it("refuses inactive, mismatched or insufficient installations before requesting a token", async () => {
+    for (const changes of [{ id: 18 }, { app_id: 99 }, { suspended_at: issue.updatedAt }, { permissions: installation.permissions }]) {
+      const { github, calls } = access(null, { ...installed, ...changes })
+      assert.equal(await github.readMonitoredIssue(ref), null)
+      assert.deepEqual(calls, ["/repos/Example/project/installation"])
+    }
+  })
+
+  it("rejects missing, transferred, archived and replaced issues or repositories", async () => {
+    for (const changes of [{ fullDatabaseId: "100" }, { nameWithOwner: "Other/project" }, { isArchived: true },
+      { issue: null }, { issue: { ...issue, fullDatabaseId: "7075072108" } }]) {
+      const { github } = access({ data: { repository: { ...repo, ...changes } } })
+      assert.equal(await github.readMonitoredIssue(ref), null)
+    }
+  })
+
+  it("never treats partial GraphQL results or truncated reference history as complete", async () => {
+    const timelineItems = { nodes: [], pageInfo: { hasNextPage: true } }
+    for (const result of [{ errors: [{ type: "RATE_LIMITED" }], data: { repository: repo } },
+      { data: { repository: { ...repo, issue: { ...issue, timelineItems } } } }]) {
+      await assert.rejects(access(result).github.readMonitoredIssue(ref), /incomplete/)
+    }
+  })
+})
+
 describe("self-service GitHub access", () => {
   it("discovers an app installation that already existed before the admin saved credentials", async () => {
     const origin = "https://moyai.example.com"

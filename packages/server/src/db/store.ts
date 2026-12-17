@@ -2,6 +2,7 @@ import type { SessionFolder } from "@moyai/shared"
 import { randomUUID } from "node:crypto"
 import pg from "pg"
 import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
+import { MemoryGitHubIssues, PostgresGitHubIssues, type GitHubIssueStore } from "./github-issues.js"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
 import { and, asc, desc, eq, getTableColumns, gt, isNotNull, isNull, lte, ne, sql } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
@@ -166,6 +167,7 @@ function canChangeApproval(
 
 export interface Store {
   readonly attachments: AttachmentStore
+  readonly githubIssues: GitHubIssueStore
   withSession<T>(id: string, fn: (store: Store, session: Session) => Promise<T>): Promise<T>
   hasUnfinishedRun(sessionId: string): Promise<boolean>
   getGatewayGrant(userId: string): Promise<string | null>
@@ -363,6 +365,7 @@ async function bootstrapSchema(pool: pg.Pool): Promise<void> {
 
 export class PostgresStore implements Store {
   readonly attachments: PostgresAttachments
+  readonly githubIssues: PostgresGitHubIssues
   private pool: pg.Pool
   private db: NodePgDatabase<Record<string, unknown>>
   private readonly transactional: boolean
@@ -382,6 +385,7 @@ export class PostgresStore implements Store {
     this.db = db ?? drizzle(this.pool)
     this.transactional = db !== undefined
     this.attachments = new PostgresAttachments(this.pool)
+    this.githubIssues = new PostgresGitHubIssues(this.pool)
   }
 
   warmSlots(pool: string) {
@@ -2057,6 +2061,7 @@ export class MemoryStore implements Store {
   private automations = new Map<string, Automation>()
   private connections = new Map<string, Connection>()
   private webhooks = new Set<string>()
+  readonly githubIssues = new MemoryGitHubIssues(this.webhooks)
   private sessionListListeners = new Map<string, Set<() => void>>()
 
   subscribeSessions(userId: string, onNotify: () => void): () => void {
