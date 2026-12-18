@@ -24,14 +24,6 @@ function renderDeployment(sets) {
   return renderTemplate("deployment", sets)
 }
 
-it("only enables GitHub issue monitoring with explicit repositories and a signing secret", () => {
-  assert.doesNotMatch(renderDeployment([]), /MOYAI_GITHUB_ISSUE_REPOSITORIES/)
-  const repos = "github.issueRepositories={Example/one@123,Example/two@456}"
-  assert.throws(() => renderDeployment([repos]), /requires hooks.githubWebhookSecretExistingSecret/)
-  assert.match(renderDeployment([repos, "hooks.githubWebhookSecretExistingSecret=hooks"]),
-    /MOYAI_GITHUB_ISSUE_REPOSITORIES\n\s+value: "Example\/one@123,Example\/two@456"/)
-})
-
 it("renders default and operator-configured gateway attribution", () => {
   assert.match(renderDeployment([]), /name: MOYAI_GATEWAY_REQUEST_TAGS_ENABLED\n\s+value: "true"/)
   assert.match(renderDeployment(["gateway.requestTagsEnabled=null"]), /name: MOYAI_GATEWAY_REQUEST_TAGS_ENABLED\n\s+value: "true"/)

@@ -40,7 +40,7 @@ Monitoring is off by default. It records private assessments and review decision
 
 1. On the installed app, grant at least **Issues: Read** and **Pull requests: Read**, approve any permission changes, and subscribe to **Issues**. Set the webhook URL to your public Moyai URL plus `/hooks/github` and select JSON delivery.
 2. Use the same webhook secret in GitHub and `GITHUB_WEBHOOK_SECRET`, even in development. In Helm set `hooks.githubWebhookSecretExistingSecret` to a Secret containing that key.
-3. Run `gh api repos/Example/project --jq .id` for each repository. Set `MOYAI_GITHUB_ISSUE_REPOSITORIES=Example/project@12345` (comma-separated for multiple repositories), or `github.issueRepositories: ["Example/project@12345"]` in Helm. Use the same list on all replicas. Update it after renames. A new repository at an old name needs its own ID.
+3. Open **Automations → GitHub issues** as a Moyai admin, choose a repository, and turn on **Monitor GitHub issues** in **Monitoring settings**. The list shows the repositories the connected app can read, so install the app on the ones you want first. Without a webhook secret the page says events are not set up and monitoring cannot be turned on.
 
 GitHub delivers new events only. Moyai queues issue opens, edits, assignments, label changes, closures, reopens, transfers and deletions. Repeated deliveries and changes that do not affect eligibility or report content are ignored. If delivery fails before acceptance, request redelivery in GitHub. Use PostgreSQL for durable processing. Development memory storage loses records on restart.
 
@@ -48,13 +48,15 @@ The worker checks the active installation, current issue, assignees and open PR 
 
 ### Review issues in Moyai
 
-Open **Automations → GitHub issues** as a Moyai admin. Choose an authorized repository, then open **Monitoring settings**. Only the deployment operator can add repositories to the list. All Moyai admins can see saved issue titles and decisions for listed repositories, including private repositories. Use authenticated deployments for real repositories. Development mode grants admin access by default.
+Open **Automations → GitHub issues** as a Moyai admin. Choose a repository, then open **Monitoring settings**. Repositories with monitoring on are labeled in the list. Any Moyai admin can turn monitoring on for a repository the app can read, and all Moyai admins can see saved issue titles and decisions for monitored repositories, including private repositories. Use authenticated deployments for real repositories. Development mode grants admin access by default.
 
-- **Monitor GitHub issues** starts enabled for repositories explicitly listed by the operator. Pausing ignores new events and blocks approvals. There is no backfill when monitoring resumes.
+- **Monitor GitHub issues** starts off for every repository. Turning it on records new events. Turning it off ignores new events and blocks approvals. There is no backfill, so issues from before monitoring was on, or while it was off, are not recorded.
 - **Eligible labels** accepts one label per line. A match on any listed label qualifies, ignoring case. Leave it empty to accept reports without labels. Excluded labels always win.
 - **Wait before checks** delays assessment of new or materially changed reports by up to seven days. For example, set 30 minutes to give contributors time to claim a report. Cancel a waiting assessment to stop it.
 - **Auto-approve investigations** defaults to off. Turning it on never approves existing candidates. Automatic decisions require a passing assessment under the same settings that accepted the event. A changed policy during the wait requires manual review for eligible reports.
 - **Max concurrent tasks** stores a future task limit only. No tasks run as a result of these decisions.
+
+Repositories are tracked by GitHub's permanent ID, so renames need no change. If the app loses access to a repository, it leaves the list, its queued issues are skipped as unavailable, and its history returns when access does.
 
 Use **Refresh** to reload saved results. Follow an issue link to read the original report. **Approve** checks the current report text, eligibility and GitHub App access again. **Reject** declines a candidate, and **Cancel** withdraws an approval. These decisions use the Moyai admin identity and do not establish personal GitHub write permission. A material issue update replaces the previous assessment and decision. Candidates from older deployments without a report digest are rechecked before review.
 

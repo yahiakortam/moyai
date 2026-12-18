@@ -1,14 +1,30 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
-import { test } from "node:test"
+import { test, type TestContext } from "node:test"
 import pg from "pg"
 import type { IssueAssessment } from "../github-issues.js"
-import { issuePolicy, savePolicy } from "../issue-policy.js"
+import { issuePolicy, monitoredRepositoryIds, savePolicy } from "../issue-policy.js"
 import { MemoryStore, PostgresStore } from "./store.js"
 
 const ref = { repository: "org/repo", repositoryId: 27, number: 4, installationId: 51, issueId: 119 }
 const assessment: IssueAssessment = {
   title: "Invalid CSV", status: "candidate", reason: "complete", openPullRequests: [], updatedAt: "2026-01-01T00:00:00Z",
+}
+
+/** A store in its own schema, so tests cannot see each other's rows. Undefined when the backend is unavailable. */
+async function isolated(t: TestContext, backend: string) {
+  const connectionString = process.env.MOYAI_TEST_DATABASE_URL
+  if (backend === "postgres" && !connectionString) return void t.skip("MOYAI_TEST_DATABASE_URL not set")
+  const schema = "issue_test_" + randomUUID().replaceAll("-", "")
+  const pool = backend === "postgres" ? new pg.Pool({ connectionString, options: `-c search_path=${schema}` }) : undefined
+  const store = pool ? new PostgresStore(pool) : new MemoryStore()
+  t.after(async () => {
+    try { await pool?.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`) }
+    finally { await store.close() }
+  })
+  if (pool) await pool.query(`CREATE SCHEMA "${schema}"`)
+  await store.init()
+  return store
 }
 
 for (const backend of ["memory", "postgres"]) {
@@ -124,17 +140,8 @@ for (const backend of ["memory", "postgres"]) {
   })
 
   test(`${backend} carries the delivered report digest to the worker and replaces it only when the report changes`, async t => {
-    const connectionString = process.env.MOYAI_TEST_DATABASE_URL
-    if (backend === "postgres" && !connectionString) return t.skip("MOYAI_TEST_DATABASE_URL not set")
-    const schema = "issue_test_" + randomUUID().replaceAll("-", "")
-    const pool = backend === "postgres" ? new pg.Pool({ connectionString, options: `-c search_path=${schema}` }) : undefined
-    const store = pool ? new PostgresStore(pool) : new MemoryStore()
-    t.after(async () => {
-      try { await pool?.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`) }
-      finally { await store.close() }
-    })
-    if (pool) await pool.query(`CREATE SCHEMA "${schema}"`)
-    await store.init()
+    const store = await isolated(t, backend)
+    if (!store) return
     const inbox = store.githubIssues
     const at = "2026-01-01T00:00:00Z"
     assert.equal(await inbox.enqueue(ref, "github:digest-1", "first", at, undefined, "digest-a"), true)
@@ -150,5 +157,24 @@ for (const backend of ["memory", "postgres"]) {
     const legacy = await inbox.claim()
     assert.equal(legacy?.number, 9)
     assert.equal(legacy?.reportDigest, null)
+  })
+
+  test(`${backend} reports which repositories are monitored from a single settings read`, async t => {
+    const store = await isolated(t, backend)
+    if (!store) return
+    const monitored = (ids: number[]) => monitoredRepositoryIds(store, ids).then(found => [...found].sort())
+    assert.deepEqual(await monitored([1, 2, 3, 4]), [])
+    assert.deepEqual(await monitored([]), [])
+    // Saving settings with monitoring off leaves a repository unmonitored, like one never configured.
+    for (const [id, enabled] of [[2, true], [3, false], [4, true]] as const) {
+      assert.ok(await savePolicy(store, id, { ...await issuePolicy(store, id), enabled }))
+    }
+    assert.deepEqual(await monitored([1, 2, 3, 4, 5]), [2, 4])
+    assert.deepEqual(await monitored([3]), [])
+    const settings = await store.getSettings(["github:issue-policy:2", "github:issue-policy:1"])
+    assert.deepEqual([...settings.keys()], ["github:issue-policy:2"])
+    assert.equal((await store.getSettings([])).size, 0)
+    // A repository with no saved settings is never monitored by default.
+    assert.equal((await issuePolicy(store, 1)).enabled, false)
   })
 }

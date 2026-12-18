@@ -5,9 +5,8 @@ import { setTimeout as delay } from "node:timers/promises"
 import type { IssuePage, IssuePolicy } from "@moyai/shared"
 import { signSessionToken } from "./auth/auth.js"
 import { loadConfig } from "./config.js"
-import { GitHubAccess } from "./github.js"
+import { GitHubAccess, type MonitorableRepository } from "./github.js"
 import type { IssueRef, IssueSnapshot } from "./github-issues.js"
-import { MemoryStore, type Store } from "./db/store.js"
 import { createServer } from "./index.js"
 import type { IssueClassifier } from "./issue-classifier.js"
 
@@ -28,12 +27,21 @@ const event = {
   },
 }
 
-async function fixture(t: TestContext, env: NodeJS.ProcessEnv = {}, shared?: Store) {
+interface FixtureOptions {
+  env?: NodeJS.ProcessEnv
+  /** Turn monitoring on for the repository through the admin API, as an admin would. */
+  monitor?: boolean
+}
+
+async function fixture(t: TestContext, { env = {}, monitor = true }: FixtureOptions = {}) {
   const config = loadConfig({
     MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_CHECKPOINT_STORAGE: "local",
-    MOYAI_GITHUB_ISSUE_REPOSITORIES: "Example/project@91", GITHUB_WEBHOOK_SECRET: secret, ...env,
+    GITHUB_WEBHOOK_SECRET: secret, ...env,
   })
   const github = new GitHubAccess(config)
+  // What the connected app can reach today. Tests change it to simulate renames and revoked access.
+  const catalog: MonitorableRepository[] = [{ id: 91, name: "example/project", installationId: 17 }]
+  const repositories = t.mock.method(github, "monitorableRepositories", async (_options?: { fresh?: boolean }) => catalog)
   const current: IssueSnapshot = {
     state: "open", title: "CSV failure", body: "Latest private report", updatedAt: liveTimestamp,
     assigned: false, labels: ["bug"], openPullRequests: [],
@@ -42,7 +50,7 @@ async function fixture(t: TestContext, env: NodeJS.ProcessEnv = {}, shared?: Sto
   const classify = t.mock.fn<IssueClassifier>(async () => ({
     status: "candidate", reason: "test_assessment",
   }))
-  const server = await createServer({ config, github, issueClassifier: classify, ...(shared && { store: shared }) })
+  const server = await createServer({ config, github, issueClassifier: classify })
   t.after(() => server.close())
   const inbox = server.store.githubIssues
   async function deliver(id: string, data: unknown = event, key = secret) {
@@ -79,36 +87,60 @@ async function fixture(t: TestContext, env: NodeJS.ProcessEnv = {}, shared?: Sto
   function decide(action: string, revision: string) {
     return app.inject({ method: "POST", url: `${repository}/3`, payload: { action, revision } })
   }
-  return { app, deliver, result, page, configure, decide, inbox, current, lookup, classify, store: server.store, close: () => server.close() }
+  if (monitor) await configure({ enabled: true })
+  return { app, deliver, result, page, configure, decide, inbox, current, lookup, classify, catalog, repositories, store: server.store }
 }
 
 describe("GitHub issue intake", () => {
-  it("requires an explicit repository name and numeric ID, and defaults to off", async t => {
-    for (const invalid of ["*", "Example/project", "Example/*@91", "Example/project@0"]) {
-      assert.throws(() => loadConfig({ MOYAI_GITHUB_ISSUE_REPOSITORIES: invalid }), /MOYAI_GITHUB_ISSUE_REPOSITORIES/)
-    }
-    const { deliver, lookup, inbox } = await fixture(t, { MOYAI_GITHUB_ISSUE_REPOSITORIES: undefined })
+  it("starts off for every repository until an admin turns it on", async t => {
+    const { deliver, lookup, inbox, page, configure } = await fixture(t, { monitor: false })
+    assert.equal((await page()).policy.enabled, false)
     assert.equal((await deliver("disabled")).json().handled, false)
     assert.equal(lookup.mock.callCount(), 0)
     assert.equal(await inbox.get(91, 3), undefined)
+    await configure({ enabled: true })
+    assert.equal((await deliver("enabled")).json().handled, true)
   })
 
-  it("never accepts unsigned configuration in development", async t => {
-    const { deliver } = await fixture(t, { GITHUB_WEBHOOK_SECRET: undefined })
-    assert.equal((await deliver("unsigned")).statusCode, 503)
+  it("cannot be turned on without a webhook secret, and never accepts unsigned events", async t => {
+    const { app, deliver, inbox, lookup, repositories, page } = await fixture(t, { env: { GITHUB_WEBHOOK_SECRET: undefined }, monitor: false })
+    assert.deepEqual((await app.inject(admin)).json(), { available: false, repositories: [] })
+    assert.equal(repositories.mock.callCount(), 0)
+    const { policy } = await page()
+    const enable = await app.inject({ method: "PUT", url: repository, payload: { ...policy, enabled: true } })
+    assert.equal(enable.statusCode, 400)
+    assert.match(enable.json().error, /webhook secret/)
+    assert.equal((await page()).policy.enabled, false)
+    assert.equal((await deliver("unsigned")).json().handled, false)
+    assert.equal(await inbox.get(91, 3), undefined)
+    assert.equal(lookup.mock.callCount(), 0)
   })
 
   it("rejects malformed or forged deliveries and ignores unmonitored repositories before any lookup", async t => {
-    const { deliver, store, lookup } = await fixture(t)
+    const { deliver, store, lookup, repositories } = await fixture(t)
+    const setup = repositories.mock.callCount()
     assert.equal((await deliver("invalid", event, "forged")).statusCode, 401)
     assert.equal((await deliver("")).statusCode, 400)
     assert.equal((await deliver("invalid", { ...event, installation: undefined })).statusCode, 400)
     assert.equal((await deliver("invalid", { ...event, issue: { ...event.issue, pull_request: {} } })).statusCode, 400)
-    for (const repository of [{ id: 91, full_name: "Other/project" }, { id: 92, full_name: "Example/project" }]) {
-      assert.equal((await deliver("invalid", { ...event, repository })).json().handled, false)
-    }
+    // Another repository, even one the app can read, is ignored until an admin turns it on.
+    assert.equal((await deliver("invalid", { ...event, repository: { id: 92, full_name: "Example/project" } })).json().handled, false)
     assert.equal(await store.hasWebhookDelivery("github:invalid"), false)
     assert.equal(lookup.mock.callCount(), 0)
+    // Intake only reads the stored policy. GitHub is not asked which repositories exist.
+    assert.equal(repositories.mock.callCount(), setup)
+  })
+
+  it("follows a repository by ID through a rename and reinstall, reading it under the name GitHub reports now", async t => {
+    const { deliver, result, lookup, catalog } = await fixture(t)
+    const calls = lookup.mock.callCount()
+    // The event still carries the old name and installation. The app now reaches it under others.
+    Object.assign(catalog[0], { name: "example/renamed", installationId: 18 })
+    assert.equal((await deliver("renamed")).json().handled, true)
+    assert.equal((await result()).status, "candidate")
+    assert.equal(lookup.mock.callCount(), calls + 1)
+    const { repository, installationId } = lookup.mock.calls.at(-1)!.arguments[0]
+    assert.deepEqual({ repository, installationId }, { repository: "example/renamed", installationId: 18 })
   })
 
   it("coalesces deliveries across actions and classifies only live text without starting a task", async t => {
@@ -210,11 +242,35 @@ describe("GitHub issue intake", () => {
     assert.equal(saved.title, "")
     assert.equal(classify.mock.callCount(), 0)
   })
+
+  it("skips work for a repository the app can no longer reach, without reading it", async t => {
+    // Removed from the installation, transferred away, or app permissions reduced after monitoring began.
+    const { deliver, result, lookup, classify, catalog } = await fixture(t)
+    catalog.length = 0
+    await deliver("removed")
+    const saved = await result()
+    assert.equal(saved.reason, "unavailable")
+    assert.equal(saved.title, "")
+    assert.equal(lookup.mock.callCount(), 0)
+    assert.equal(classify.mock.callCount(), 0)
+  })
+
+  it("retries instead of skipping when GitHub cannot say which repositories are reachable", async t => {
+    const { deliver, inbox, classify, lookup, repositories } = await fixture(t)
+    repositories.mock.mockImplementation(async () => { throw new Error("GitHub is down") })
+    const retry = t.mock.method(inbox, "retry")
+    await deliver("outage")
+    for (let i = 0; i < 100 && !retry.mock.callCount(); i++) await delay(10)
+    assert.equal(retry.mock.callCount(), 1)
+    assert.equal((await inbox.get(91, 3))?.assessment, null)
+    assert.equal(lookup.mock.callCount(), 0)
+    assert.equal(classify.mock.callCount(), 0)
+  })
 })
 
 describe("GitHub issue review", () => {
   it("requires an authenticated administrator for every review endpoint", async t => {
-    const { app } = await fixture(t, { MOYAI_AUTH_MODE: "local", MOYAI_SESSION_SECRET: secret })
+    const { app } = await fixture(t, { env: { MOYAI_AUTH_MODE: "local", MOYAI_SESSION_SECRET: secret }, monitor: false })
     const token = signSessionToken({ id: "user-member", email: "member@example.com", name: "Member", role: "member", teamId: null }, secret)
     for (const [method, url] of [["GET", admin], ["GET", repository], ["PUT", repository], ["POST", `${repository}/3`]] as const) {
       assert.equal((await app.inject({ method, url })).statusCode, 401)
@@ -222,9 +278,21 @@ describe("GitHub issue review", () => {
     }
   })
 
-  it("keeps policy edits and decisions inside the operator's repository allowlist", async t => {
-    const { app, page, deliver, result, lookup } = await fixture(t)
-    assert.deepEqual((await app.inject(admin)).json().repositories, [{ id: 91, name: "example/project" }])
+  it("lists the repositories the app can read and which of them are monitored", async t => {
+    const { app, catalog, configure } = await fixture(t)
+    catalog.push({ id: 92, name: "example/other", installationId: 17 })
+    assert.deepEqual((await app.inject(admin)).json(), { available: true, repositories: [
+      { id: 91, name: "example/project", monitored: true }, { id: 92, name: "example/other", monitored: false },
+    ] })
+    await configure({ enabled: false })
+    assert.deepEqual((await app.inject(admin)).json().repositories.map((repo: { monitored: boolean }) => repo.monitored), [false, false])
+    const payload = { ...(await app.inject(`${admin}/92`)).json().policy, enabled: true }
+    assert.equal((await app.inject({ method: "PUT", url: `${admin}/92`, payload })).statusCode, 200)
+    assert.deepEqual((await app.inject(admin)).json().repositories.map((repo: { monitored: boolean }) => repo.monitored), [false, true])
+  })
+
+  it("only acts on repositories the app can read, and checks GitHub live before saving settings", async t => {
+    const { app, page, deliver, result, lookup, repositories, catalog } = await fixture(t)
     await deliver("listed")
     await result()
     const { policy, issues } = await page()
@@ -235,25 +303,48 @@ describe("GitHub issue review", () => {
     assert.equal((await app.inject({ method: "POST", url: `${other}/3`, payload })).statusCode, 404)
     assert.equal(lookup.mock.callCount(), 1)
     assert.equal((await page()).issues[0].status, "pending")
+
+    // Listing and saving settings ask GitHub for a fresh answer. Reading the queue accepts a recent one.
+    const fresh = (action: () => Promise<unknown>) => {
+      const before = repositories.mock.callCount()
+      return action().then(() => repositories.mock.calls.slice(before).map(call => call.arguments[0]?.fresh ?? false))
+    }
+    assert.deepEqual(await fresh(() => app.inject(admin)), [true])
+    assert.deepEqual(await fresh(() => app.inject({ method: "PUT", url: repository, payload: policy })), [true])
+    assert.deepEqual(await fresh(() => page()), [false])
+
+    // Once the app loses the repository, nothing about it can be read, changed or approved.
+    catalog.length = 0
+    assert.equal((await app.inject(repository)).statusCode, 404)
+    assert.equal((await app.inject({ method: "PUT", url: repository, payload: policy })).statusCode, 404)
+    assert.equal((await app.inject({ method: "POST", url: `${repository}/3`, payload })).statusCode, 404)
+    assert.deepEqual((await app.inject(admin)).json(), { available: true, repositories: [] })
   })
 
-  it("keeps review records visible and readable after the operator updates the allowlist for a rename", async t => {
-    const store = new MemoryStore()
-    const before = await fixture(t, {}, store)
-    await before.deliver("before-rename")
-    await before.result()
-    await before.close()
+  it("reports GitHub failures without exposing details, and recovers once GitHub does", async t => {
+    const { app, repositories, catalog } = await fixture(t)
+    repositories.mock.mockImplementation(async () => { throw new Error("secret-detail") })
+    for (const url of [admin, repository]) {
+      const response = await app.inject(url)
+      assert.equal(response.statusCode, 503)
+      assert.doesNotMatch(response.body, /secret-detail/)
+    }
+    repositories.mock.mockImplementation(async () => catalog)
+    assert.equal((await app.inject(admin)).statusCode, 200)
+  })
 
-    const after = await fixture(t, { MOYAI_GITHUB_ISSUE_REPOSITORIES: "Example/renamed@91" }, store)
-    assert.deepEqual((await after.app.inject(admin)).json().repositories, [{ id: 91, name: "example/renamed" }])
-    const { issues: [pending] } = await after.page()
+  it("keeps review records visible and approvable after a rename or reinstall", async t => {
+    const { page, deliver, result, decide, lookup, catalog } = await fixture(t)
+    await deliver("before-rename")
+    await result()
+    Object.assign(catalog[0], { name: "example/renamed", installationId: 18 })
+    const { issues: [pending] } = await page()
     assert.equal(pending.status, "pending")
-    // The row still holds the name from its last event. The live read must use the listed name.
-    assert.equal((await after.decide("approve", pending.revision)).statusCode, 200)
-    assert.equal(after.lookup.mock.calls[0].arguments[0].repository, "example/renamed")
-    assert.equal((await after.page()).issues[0].status, "approved")
-    // A delivery under the old name is no longer accepted.
-    assert.equal((await after.deliver("old-name")).json().handled, false)
+    // The row keeps the name and installation from its last event. The live read must not use them.
+    assert.equal((await decide("approve", pending.revision)).statusCode, 200)
+    const { repository, installationId } = lookup.mock.calls.at(-1)!.arguments[0]
+    assert.deepEqual({ repository, installationId }, { repository: "example/renamed", installationId: 18 })
+    assert.equal((await page()).issues[0].status, "approved")
   })
 
   it("validates policy changes, rejects stale writes and pauses new intake", async t => {
@@ -338,6 +429,30 @@ describe("GitHub issue review", () => {
     assert.equal(policy.autoApprove, true)
     assert.equal(policy.maxConcurrency, 2)
     assert.equal(issues[0].status, "pending")
+  })
+
+  it("does not auto-approve a report if monitoring is turned off during classification", async t => {
+    const { configure, page, deliver, result, classify, decide } = await fixture(t)
+    await configure({ autoApprove: true })
+    classify.mock.mockImplementation(async () => {
+      await configure({ enabled: false })
+      return { status: "candidate", reason: "test_assessment" }
+    })
+    await deliver("paused-race")
+    await result()
+    const { issues: [row], policy } = await page()
+    assert.equal(policy.enabled, false)
+    assert.equal(row.status, "pending")
+    assert.equal((await decide("approve", row.revision)).statusCode, 409)
+    assert.equal((await page()).issues[0].status, "pending")
+  })
+
+  it("lets exactly one of two simultaneous settings saves win", async t => {
+    const { app, page } = await fixture(t)
+    const { policy } = await page()
+    const save = (waitMinutes: number) => app.inject({ method: "PUT", url: repository, payload: { ...policy, waitMinutes } })
+    const codes = (await Promise.all([save(5), save(10)])).map(response => response.statusCode).sort()
+    assert.deepEqual(codes, [200, 409])
   })
 
   it("checks live labels before auto-approval, including changes that affect label eligibility", async t => {

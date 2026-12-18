@@ -1,6 +1,6 @@
 import pg from "pg"
 import { z } from "zod"
-import { DEFAULT_BLUEPRINTS, GitHubRepoName, McpEndpointSchema, PrepareCommands, RuntimeProfileSchema } from "@moyai/shared"
+import { DEFAULT_BLUEPRINTS, McpEndpointSchema, PrepareCommands, RuntimeProfileSchema } from "@moyai/shared"
 import { gatewayRoot, signInEndpoint } from "./gateway/url.js"
 
 const cpuQuantityPattern = /^(\d+)(?:\.(\d{1,3})|(m))?$/
@@ -169,12 +169,6 @@ const ConfigSchema = z.object({
   githubUserAppClientId: z.string().optional(),
   githubUserAppClientSecret: z.string().optional(),
   githubWebhookSecret: z.string().min(1).optional(),
-  // Pin the name and numeric identity so a replacement repository cannot inherit monitoring.
-  githubIssueRepositories: z.array(z.string().transform(value => value.toLowerCase()).refine(value => {
-    const [name, id, ...extra] = value.split("@")
-    return !extra.length && GitHubRepoName.safeParse(name).success && !name.endsWith("/.") && !name.endsWith("/..")
-      && /^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id))
-  }, "Expected owner/repository@repositoryId in MOYAI_GITHUB_ISSUE_REPOSITORIES")),
 
   // Inbound automation verification (required outside isolated dev deployments).
   slackSigningSecret: z.string().min(1).optional(),
@@ -320,7 +314,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     githubUserAppClientId: env.GITHUB_USER_APP_CLIENT_ID,
     githubUserAppClientSecret: env.GITHUB_USER_APP_CLIENT_SECRET,
     githubWebhookSecret: env.GITHUB_WEBHOOK_SECRET || undefined,
-    githubIssueRepositories: parseIdList(env.MOYAI_GITHUB_ISSUE_REPOSITORIES),
     slackSigningSecret: env.SLACK_SIGNING_SECRET || undefined,
     slackApp: env.SLACK_CLIENT_ID && env.SLACK_CLIENT_SECRET && env.SLACK_SIGNING_SECRET
       ? { clientId: env.SLACK_CLIENT_ID, clientSecret: env.SLACK_CLIENT_SECRET, signingSecret: env.SLACK_SIGNING_SECRET }

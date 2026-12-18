@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { createRequire } from "node:module"
-import test from "node:test"
+import test, { type TestContext } from "node:test"
 import React, { act } from "react"
 import { createServer } from "vite"
 
@@ -8,7 +8,8 @@ const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
   JSDOM: new (html: string) => { window: Window & typeof globalThis }
 }
 
-test("only admins open GitHub issue reviews and decisions use the displayed revision", async t => {
+/** Renders the automations panel in jsdom with `fetch` answered by `handler`. */
+async function mountPanel(t: TestContext, handler: (path: string, init: RequestInit) => Response | Promise<Response>) {
   const { window } = new JSDOM('<div id="root"></div>')
   const cleanup: (() => unknown | Promise<unknown>)[] = [() => window.close()]
   t.after(async () => {
@@ -25,7 +26,23 @@ test("only admins open GitHub issue reviews and decisions use the displayed revi
     Object.defineProperty(globalThis, key, { configurable: true, value })
     cleanup.push(() => previous ? Object.defineProperty(globalThis, key, previous) : Reflect.deleteProperty(globalThis, key))
   }
+  t.mock.method(globalThis, "fetch", handler)
+  const server = await createServer({
+    configFile: "src/vite.config.ts", server: { middlewareMode: true, ws: false },
+    appType: "custom", optimizeDeps: { noDiscovery: true },
+  })
+  cleanup.push(() => server.close())
+  const { AutomationsPanel } = await server.ssrLoadModule("/components/AutomationsPanel.tsx") as typeof import("./components/AutomationsPanel")
+  const { createRoot } = await import("react-dom/client")
+  const root = createRoot(document.querySelector("#root")!)
+  cleanup.push(() => act(() => root.unmount()))
+  const render = (admin: boolean) => act(() => root.render(React.createElement(AutomationsPanel, { admin, onOpenSession() {} })))
+  const button = (text: string) => Array.from(document.querySelectorAll("button")).find(b => b.textContent === text)
+  const click = (text: string) => act(async () => { button(text)!.click() })
+  return { render, button, click }
+}
 
+test("only admins open GitHub issue reviews and decisions use the displayed revision", async t => {
   const base = "/api/admin/github-issues"
   const requests: string[] = []
   const decisions: unknown[] = []
@@ -34,9 +51,9 @@ test("only admins open GitHub issue reviews and decisions use the displayed revi
   let revision = "initial"
   let policyRevision = "default"
   let policyLabels: string[] = []
-  t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
+  const { render, button, click } = await mountPanel(t, async (path, init) => {
     requests.push(path)
-    if (path === base) return Response.json({ repositories: [{ id: 42, name: "org/project" }] })
+    if (path === base) return Response.json({ available: true, repositories: [{ id: 42, name: "org/project", monitored: enabled }] })
     if (path === base + "/42?offset=0") return Response.json({
       policy: { enabled, autoApprove: false, labels: policyLabels, waitMinutes: 0, maxConcurrency: 1, revision: policyRevision },
       issues: [{ number: 7, title: "Fix search", status: decisions.length > 1 ? "approved" : "pending",
@@ -63,19 +80,6 @@ test("only admins open GitHub issue reviews and decisions use the displayed revi
     }
     return Response.json({ automations: [], bots: [] })
   })
-  const server = await createServer({
-    configFile: "src/vite.config.ts", server: { middlewareMode: true, ws: false },
-    appType: "custom", optimizeDeps: { noDiscovery: true },
-  })
-  cleanup.push(() => server.close())
-  const { AutomationsPanel } = await server.ssrLoadModule("/components/AutomationsPanel.tsx") as typeof import("./components/AutomationsPanel")
-  const { createRoot } = await import("react-dom/client")
-  const root = createRoot(document.querySelector("#root")!)
-  cleanup.push(() => act(() => root.unmount()))
-  const render = (admin: boolean) => act(() => root.render(React.createElement(AutomationsPanel, { admin, onOpenSession() {} })))
-  const button = (text: string) => Array.from(document.querySelectorAll("button")).find(b => b.textContent === text)
-  const click = (text: string) => act(async () => { button(text)!.click() })
-
   await render(false)
   assert.equal(button("GitHub issues"), undefined)
   await render(true)
@@ -83,6 +87,8 @@ test("only admins open GitHub issue reviews and decisions use the displayed revi
   await click("GitHub issues")
   assert.equal(document.querySelector("article a")?.getAttribute("href"), "https://github.com/org/project/issues/7")
   assert.equal(button("Approve")?.disabled, true)
+  const selector = () => document.querySelector('button[aria-label^="Repository,"]')?.textContent
+  assert.equal(selector(), "org/project")
   await click("Monitoring settings")
   document.querySelector<HTMLInputElement>('[name=enabled]')!.click()
   document.querySelector<HTMLTextAreaElement>('[name=labels]')!.value = " bug \n\n priority, high"
@@ -91,6 +97,9 @@ test("only admins open GitHub issue reviews and decisions use the displayed revi
     enabled: true, autoApprove: false, labels: ["bug", "priority, high"], waitMinutes: 0,
     maxConcurrency: 1, revision: "default",
   }])
+  // The selector shows which repositories are monitored without reloading GitHub's list.
+  assert.equal(selector(), "org/project · monitoring on")
+  assert.equal(requests.filter(path => path === base).length, 1)
   // Another admin saves while this form is open. A conflict reloads the latest settings instead of failing every retry.
   policies.length = 0
   await click("Monitoring settings")
@@ -115,4 +124,25 @@ test("only admins open GitHub issue reviews and decisions use the displayed revi
   assert.equal(requests.at(-1), base + "/42?offset=25")
   assert.equal(button("Next")?.disabled, true)
   assert.equal(button("Previous")?.disabled, false)
+})
+
+test("explains when issue events or repositories are unavailable, and recovers on refresh", async t => {
+  const base = "/api/admin/github-issues"
+  let list: unknown = { available: false, repositories: [] }
+  const { render, button, click } = await mountPanel(t, async path => {
+    if (path === base) return Response.json(list)
+    return Response.json({ automations: [], bots: [] })
+  })
+  await render(true)
+  await click("GitHub issues")
+  assert.match(document.body.textContent!, /Issue events are not set up/)
+  assert.equal(button("Monitoring settings"), undefined)
+  list = { available: true, repositories: [] }
+  await click("Refresh")
+  assert.match(document.body.textContent!, /No repositories available/)
+  assert.match(document.body.textContent!, /Issues and Pull requests/)
+  list = { available: true, repositories: [{ id: 42, name: "org/project", monitored: false }] }
+  await click("Refresh")
+  assert.equal(document.body.textContent!.includes("No repositories available"), false)
+  assert.ok(button("Monitoring settings"))
 })

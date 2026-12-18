@@ -14,6 +14,7 @@ import type {
   HarnessEntry,
   IssuePage,
   IssuePolicy,
+  IssueRepositories,
   Run,
   Session,
   SessionFolder,
@@ -297,7 +298,7 @@ export const api = {
   runAutomation: (id: string) =>
     req<{ ok: boolean; sessionId: string | null }>(`/api/automations/${id}/run`, { method: "POST" }),
 
-  listIssueRepositories: () => req<{ repositories: { id: number; name: string }[] }>("/api/admin/github-issues"),
+  listIssueRepositories: () => req<IssueRepositories>("/api/admin/github-issues"),
   listIssues: (repositoryId: number, offset: number) =>
     req<IssuePage>(`/api/admin/github-issues/${repositoryId}?offset=${offset}`),
   saveIssuePolicy: (repositoryId: number, policy: IssuePolicy) =>

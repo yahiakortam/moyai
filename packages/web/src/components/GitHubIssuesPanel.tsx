@@ -1,12 +1,11 @@
 import React from "react"
-import type { IssuePage, IssuePolicy, IssueReview } from "@moyai/shared"
+import type { IssuePage, IssuePolicy, IssueRepositories, IssueRepository, IssueReview } from "@moyai/shared"
 import { ArrowLeft, CircleDot, RefreshCw, Settings2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { api, ApiError } from "../v2-api"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, errorMessage } from "./ManagementUI"
 import { SearchSelect } from "./SearchSelect"
 
-type Repository = { id: number; name: string }
 const PAGE_SIZE = 25
 const statusLabels: Record<IssueReview["status"], string> = {
   waiting: "Waiting for checks", pending: "Needs approval", needs_info: "Needs information",
@@ -21,20 +20,29 @@ const reasons: Record<string, string> = {
 }
 
 export function GitHubIssuesPanel({ onBack }: { onBack: () => void }) {
-  const [repositories, setRepositories] = React.useState<Repository[]>([])
+  const [catalog, setCatalog] = React.useState<IssueRepositories>()
   const [selected, setSelected] = React.useState<number>()
   const [loading, setLoading] = React.useState(true)
   const [error, setError] = React.useState("")
+  const repositories = catalog?.repositories ?? []
   const repository = repositories.find(repo => repo.id === selected) ?? repositories[0]
 
   async function load() {
     setLoading(true)
     setError("")
-    try { setRepositories((await api.listIssueRepositories()).repositories) }
+    try { setCatalog(await api.listIssueRepositories()) }
     catch (cause) { setError(errorMessage(cause)) }
     finally { setLoading(false) }
   }
   React.useEffect(() => { void load() }, [])
+
+  // Keep the selector's monitoring labels current after settings change, without reloading GitHub's list.
+  const setMonitored = React.useCallback((id: number, monitored: boolean) => {
+    setCatalog(current => current && {
+      ...current,
+      repositories: current.repositories.map(repo => repo.id === id && repo.monitored !== monitored ? { ...repo, monitored } : repo),
+    })
+  }, [])
 
   return <div className="management-panel">
     <div className="panel-content">
@@ -43,17 +51,23 @@ export function GitHubIssuesPanel({ onBack }: { onBack: () => void }) {
       </PanelHeader>
       {loading ? <p className="management-muted" role="status">Loading repositories…</p>
         : error ? <ErrorNotice>{error}<Button variant="ghost" onClick={load}>Retry</Button></ErrorNotice>
-        : !repository ? <EmptyState icon={CircleDot} title="No authorized repositories"
-          description="Ask your deployment administrator to allow a repository for GitHub issue monitoring.">
+        : !catalog?.available ? <EmptyState icon={CircleDot} title="Issue events are not set up"
+          description="Ask your deployment administrator to set a GitHub webhook secret so Moyai can receive issue events.">
           <Button variant="outline" onClick={load}>Refresh</Button>
         </EmptyState>
-        : <IssueQueue key={repository.id} repository={repository} repositories={repositories} onSelect={setSelected} />}
+        : !repository ? <EmptyState icon={CircleDot} title="No repositories available"
+          description="Install your GitHub App on a repository and grant it read access to Issues and Pull requests. Then refresh.">
+          <Button variant="outline" onClick={load}>Refresh</Button>
+        </EmptyState>
+        : <IssueQueue key={repository.id} repository={repository} repositories={repositories}
+          onSelect={setSelected} onMonitored={setMonitored} />}
     </div>
   </div>
 }
 
-function IssueQueue({ repository, repositories, onSelect }: {
-  repository: Repository; repositories: Repository[]; onSelect: (id: number) => void
+function IssueQueue({ repository, repositories, onSelect, onMonitored }: {
+  repository: IssueRepository; repositories: IssueRepository[]; onSelect: (id: number) => void
+  onMonitored: (id: number, monitored: boolean) => void
 }) {
   const [page, setPage] = React.useState<IssuePage>()
   const [offset, setOffset] = React.useState(0)
@@ -69,13 +83,15 @@ function IssueQueue({ repository, repositories, onSelect }: {
     setLoading(true)
     setError("")
     try {
-      setPage(await api.listIssues(repository.id, start))
+      const next = await api.listIssues(repository.id, start)
+      setPage(next)
       setOffset(start)
+      onMonitored(repository.id, next.policy.enabled)
     } catch (cause) {
       setPage(undefined)
       setError(errorMessage(cause))
     } finally { setLoading(false) }
-  }, [repository.id])
+  }, [repository.id, onMonitored])
   React.useEffect(() => { void load(0) }, [load])
   React.useEffect(() => {
     toolbar.current?.scrollIntoView?.({ block: "nearest" })
@@ -96,7 +112,7 @@ function IssueQueue({ repository, repositories, onSelect }: {
   return <>
     <div className="management-toolbar" ref={toolbar}>
       <SearchSelect label="Repository" value={String(repository.id)} disabled={busy !== undefined}
-        options={repositories.map(repo => ({ value: String(repo.id), label: repo.name }))}
+        options={repositories.map(repo => ({ value: String(repo.id), label: repo.monitored ? `${repo.name} · monitoring on` : repo.name }))}
         onChange={value => onSelect(Number(value))} />
       <div className="management-actions">
         <Button variant="ghost" disabled={disabled} onClick={() => load(offset)}><RefreshCw />Refresh</Button>
@@ -162,7 +178,7 @@ function IssueQueue({ repository, repositories, onSelect }: {
 }
 
 function PolicyDialog({ repository, policy, notice, onClose, onSaved, onConflict }: {
-  repository: Repository; policy: IssuePolicy; notice: string; onClose: () => void; onSaved: () => void
+  repository: IssueRepository; policy: IssuePolicy; notice: string; onClose: () => void; onSaved: () => void
   onConflict: () => Promise<void>
 }) {
   const formId = React.useId()
@@ -204,7 +220,7 @@ function PolicyDialog({ repository, policy, notice, onClose, onSaved, onConflict
       <div>
         <label className="management-check"><input type="checkbox" name="enabled" defaultChecked={policy.enabled} />Monitor GitHub issues</label>
         <label className="management-check"><input type="checkbox" name="autoApprove" defaultChecked={policy.autoApprove} />Auto-approve investigations</label>
-        <p className="management-muted">Only new reports that pass checks qualify. Issues already awaiting approval still need a decision.</p>
+        <p className="management-muted">Monitoring starts off and does not backfill earlier issues. Only new reports that pass checks qualify. Issues already awaiting approval still need a decision.</p>
       </div>
       <Field label="Eligible labels" hint="Match any listed label, one per line. Leave blank to require no label. Moyai always skips duplicate, invalid, wontfix and security.">
         <textarea name="labels" rows={3} defaultValue={policy.labels.join("\n")} placeholder={"bug\nhelp wanted"} />

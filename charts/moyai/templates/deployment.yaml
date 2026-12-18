@@ -289,13 +289,6 @@ spec:
                   key: {{ .Values.testServices.temporalAddressSecretKey | quote }}
                   optional: true
             {{- end }}
-            {{- with .Values.github.issueRepositories }}
-            {{- if not $.Values.hooks.githubWebhookSecretExistingSecret }}
-            {{- fail "github.issueRepositories requires hooks.githubWebhookSecretExistingSecret" }}
-            {{- end }}
-            - name: MOYAI_GITHUB_ISSUE_REPOSITORIES
-              value: {{ join "," . | quote }}
-            {{- end }}
             {{- if .Values.github.organization }}
             - name: GITHUB_ORGANIZATION
               value: {{ .Values.github.organization | quote }}

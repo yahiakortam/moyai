@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto"
 import { GitHubRepoName } from "@moyai/shared"
 import { z } from "zod"
+import type { AppConfig } from "./config.js"
 import type { IssueJob } from "./db/github-issues.js"
 import type { Store } from "./db/store.js"
 import { ineligible, issuePolicy, labelExclusion, reportDigest } from "./issue-policy.js"
@@ -48,6 +49,11 @@ const issueEvent = z.object({
   }),
 })
 
+/** Events only arrive signed, so monitoring needs the webhook secret before an admin can turn it on. */
+export function monitoringAvailable(config: Pick<AppConfig, "githubWebhookSecret">) {
+  return Boolean(config.githubWebhookSecret)
+}
+
 const actions = new Set(["opened", "reopened", "edited", "closed", "assigned", "unassigned", "labeled", "unlabeled", "deleted", "transferred"])
 
 export class GitHubIssues {
@@ -55,22 +61,10 @@ export class GitHubIssues {
   private timer?: NodeJS.Timeout
 
   constructor(
-    private readonly repositories: readonly string[],
     private readonly store: Store,
-    private readonly github: Pick<GitHubAccess, "readMonitoredIssue">,
+    private readonly github: Pick<GitHubAccess, "readMonitoredIssue" | "monitorableRepositories">,
     private readonly classify: IssueClassifier,
   ) {}
-
-  private monitors(ref: IssueRef) {
-    return this.repositories.includes(`${ref.repository.toLowerCase()}@${ref.repositoryId}`)
-  }
-
-  // The numeric ID is the identity. Work queued before a rename still carries the old name,
-  // so read it under the name the operator has listed now.
-  private current(ref: IssueRef): IssueRef | undefined {
-    const entry = this.repositories.find(item => item.endsWith(`@${ref.repositoryId}`))
-    return entry ? { ...ref, repository: entry.slice(0, entry.lastIndexOf("@")) } : undefined
-  }
 
   async receive(body: Record<string, unknown>, deliveryKey: string) {
     if (typeof body.action !== "string" || !actions.has(body.action)) return { handled: false }
@@ -79,7 +73,8 @@ export class GitHubIssues {
       repository: repository.full_name.toLowerCase(), repositoryId: repository.id,
       installationId: installation.id, issueId: issue.id, number: issue.number,
     }
-    if (!this.monitors(ref)) return { handled: false }
+    // An admin turning monitoring on for the repository is the only gate here. The worker checks
+    // GitHub again before anything is read, so a stale policy cannot expose a repository.
     const policy = await issuePolicy(this.store, ref.repositoryId)
     if (!policy.enabled) return { handled: false }
 
@@ -104,8 +99,12 @@ export class GitHubIssues {
     if (!policy.enabled) {
       return { status: "skipped", reason: "paused", title: "", openPullRequests: [], updatedAt: ref.sourceUpdatedAt, policyRevision: policy.revision }
     }
-    const listed = this.current(ref)
-    const issue = listed ? await this.github.readMonitoredIssue(listed) : null
+    // The numeric ID is the identity. Queued work can carry a name or installation from an
+    // older event, so read it under what the app can reach today. GitHub errors retry.
+    const repository = (await this.github.monitorableRepositories()).find(item => item.id === ref.repositoryId)
+    const issue = repository
+      ? await this.github.readMonitoredIssue({ ...ref, repository: repository.name, installationId: repository.installationId })
+      : null
     if (!issue) {
       return { status: "skipped", reason: "unavailable", title: "", openPullRequests: [], updatedAt: ref.sourceUpdatedAt }
     }

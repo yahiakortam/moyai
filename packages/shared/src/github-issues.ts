@@ -27,6 +27,19 @@ export interface IssueReview {
   decidedAt: string | null
 }
 
+export interface IssueRepository {
+  id: number
+  name: string
+  /** An admin has turned monitoring on for this repository. */
+  monitored: boolean
+}
+
+export interface IssueRepositories {
+  /** False until the deployment has a webhook secret, because no events can arrive without one. */
+  available: boolean
+  repositories: IssueRepository[]
+}
+
 export interface IssuePage {
   policy: IssuePolicy
   issues: IssueReview[]

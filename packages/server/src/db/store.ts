@@ -4,7 +4,7 @@ import pg from "pg"
 import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
 import { MemoryGitHubIssues, PostgresGitHubIssues, type GitHubIssueStore } from "./github-issues.js"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
-import { and, asc, desc, eq, getTableColumns, gt, isNotNull, isNull, lte, ne, sql } from "drizzle-orm"
+import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lte, ne, sql } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
 import type { SessionWake, WakeQuery } from "../runtime/session-wakes.js"
 import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
@@ -304,6 +304,7 @@ export interface Store {
   hasActiveAdmin(): Promise<boolean>
 
   getSetting(key: string): Promise<StoredSetting | null>
+  getSettings(keys: string[]): Promise<Map<string, StoredSetting>>
   putSetting(key: string, value: Record<string, unknown> | null): Promise<void>
   /** Inserts only when the key is absent and returns the stored winner, so concurrent replicas converge on one value. */
   initSetting(key: string, value: Record<string, unknown>): Promise<StoredSetting>
@@ -1943,6 +1944,12 @@ export class PostgresStore implements Store {
     return row ? { value: row.value, updatedAt: toIso(row.updatedAt) } : null
   }
 
+  async getSettings(keys: string[]): Promise<Map<string, StoredSetting>> {
+    if (!keys.length) return new Map()
+    const rows = await this.db.select().from(appSettingsTable).where(inArray(appSettingsTable.key, keys))
+    return new Map(rows.map(row => [row.key, { value: row.value, updatedAt: toIso(row.updatedAt) }]))
+  }
+
   async putSetting(key: string, value: Record<string, unknown> | null): Promise<void> {
     if (!value) {
       await this.db.delete(appSettingsTable).where(eq(appSettingsTable.key, key))
@@ -2700,6 +2707,15 @@ export class MemoryStore implements Store {
   async getSetting(key: string): Promise<StoredSetting | null> {
     const setting = this.settings.get(key)
     return setting ? { value: structuredClone(setting.value), updatedAt: setting.updatedAt } : null
+  }
+
+  async getSettings(keys: string[]): Promise<Map<string, StoredSetting>> {
+    const found = new Map<string, StoredSetting>()
+    for (const key of keys) {
+      const setting = await this.getSetting(key)
+      if (setting) found.set(key, setting)
+    }
+    return found
   }
 
   private directoryUpdates: Promise<void> = Promise.resolve()

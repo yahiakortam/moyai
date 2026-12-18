@@ -100,6 +100,120 @@ describe("monitored issues", () => {
   })
 })
 
+describe("monitorable repositories", () => {
+  // Issue monitoring needs no code access. This app can read reports and their pull requests only.
+  const readOnly = { ...installation, permissions: { metadata: "read", issues: "read", pull_requests: "read" } }
+  const archived = (id: number) => ({ ...repository(id), archived: true })
+
+  function listing(options: { details?: unknown; pages?: unknown[][] } = {}) {
+    const calls: { path: string; body?: unknown }[] = []
+    const state = { time: now, failRepositories: false }
+    const pages = options.pages ?? [[repository(2), repository(1), archived(3)]]
+    const github = new GitHubAccess(config, async (input, init) => {
+      const url = new URL(String(input))
+      calls.push({ path: url.pathname, body: init?.body ? JSON.parse(String(init.body)) : undefined })
+      switch (url.pathname) {
+        case "/orgs/Example/installation": return options.details === null ? json({}, 404) : json(options.details ?? readOnly)
+        case "/app/installations/17/access_tokens":
+          return json({ token: "listing-token", expires_at: new Date(state.time + 3600000).toISOString() }, 201)
+        case "/installation/repositories":
+          assert.equal(new Headers(init?.headers).get("authorization"), "Bearer listing-token")
+          if (state.failRepositories) return json({}, 500)
+          return json({ repositories: pages[Number(url.searchParams.get("page")) - 1] ?? [] })
+        default: throw new Error(`Unexpected GitHub request ${url.pathname}`)
+      }
+    }, () => state.time)
+    const loads = () => calls.filter(call => call.path === "/installation/repositories").length
+    return { github, calls, state, loads }
+  }
+
+  it("lists repositories where the app can read issues and pull requests, without code access", async () => {
+    const { github, calls } = listing()
+    assert.deepEqual(await github.monitorableRepositories(), [
+      { id: 1, name: "example/repo-1", installationId: 17 }, { id: 2, name: "example/repo-2", installationId: 17 },
+    ])
+    assert.deepEqual(calls.find(call => call.path.endsWith("/access_tokens"))?.body,
+      { permissions: { issues: "read", pull_requests: "read" } })
+  })
+
+  it("returns nothing, and requests no token, for an installation it cannot monitor", async () => {
+    for (const details of [
+      { ...readOnly, suspended_at: new Date(now).toISOString() },
+      { ...readOnly, permissions: { metadata: "read", issues: "read" } },
+      { ...readOnly, permissions: { metadata: "read", pull_requests: "read" } },
+      { ...readOnly, permissions: { contents: "write", pull_requests: "write" } },
+      null,
+    ]) {
+      const { github, calls } = listing({ details })
+      assert.deepEqual(await github.monitorableRepositories(), [])
+      assert.deepEqual(calls.map(call => call.path), ["/orgs/Example/installation"])
+    }
+  })
+
+  it("reads every page of a large installation", async () => {
+    const full = Array.from({ length: 100 }, (_, index) => repository(index + 1))
+    const { github } = listing({ pages: [full, [repository(101)]] })
+    assert.equal((await github.monitorableRepositories()).length, 101)
+  })
+
+  it("answers from a short-lived cache, and reads again when asked for a fresh list", async () => {
+    const { github, state, loads } = listing()
+    await github.monitorableRepositories()
+    state.time += 29_000
+    await github.monitorableRepositories()
+    assert.equal(loads(), 1)
+    await github.monitorableRepositories({ fresh: true })
+    assert.equal(loads(), 2)
+    state.time += 31_000
+    await github.monitorableRepositories()
+    assert.equal(loads(), 3)
+  })
+
+  it("shares one read between simultaneous callers and never caches a failure", async () => {
+    const { github, state, loads } = listing()
+    state.failRepositories = true
+    await Promise.all([github.monitorableRepositories(), github.monitorableRepositories()].map(call =>
+      assert.rejects(call, /repositories could not be loaded/)))
+    assert.equal(loads(), 1)
+    state.failRepositories = false
+    assert.equal((await github.monitorableRepositories()).length, 2)
+    assert.equal(loads(), 2)
+  })
+
+  it("uses the installations connected in Settings, skipping suspended and removed ones", async () => {
+    const origin = "https://moyai.example.com"
+    const admin = { id: "admin", email: "admin@example.com", name: "Admin", role: "admin" as const, teamId: null }
+    const details: Record<string, unknown> = {
+      17: readOnly, 18: { ...readOnly, id: 18, suspended_at: new Date(now).toISOString() }, 20: { ...readOnly, id: 20 },
+    }
+    const github = new GitHubAccess(loadConfig({
+      MOYAI_AUTH_MODE: "accounts", MOYAI_PUBLIC_URL: origin, MOYAI_SESSION_SECRET: randomBytes(32).toString("base64url"),
+    }), async (input, init) => {
+      const { pathname } = new URL(String(input))
+      const token = /^\/app\/installations\/(\d+)\/access_tokens$/.exec(pathname)
+      if (token) return json({ token: `token-${token[1]}`, expires_at: new Date(now + 3600000).toISOString() }, 201)
+      const detail = /^\/app\/installations\/(\d+)$/.exec(pathname)
+      if (detail) return details[detail[1]!] ? json(details[detail[1]!]) : json({}, 404)
+      switch (pathname) {
+        case "/app": return json({ id: 42, slug: "moyai-test", client_id: "client-id" })
+        case "/applications/client-id/token": return json({}, 404)
+        case "/app/installations": return json([readOnly, { ...readOnly, id: 18 }, { ...readOnly, id: 19 }, { ...readOnly, id: 20 }])
+        case "/installation/repositories": {
+          const auth = new Headers(init?.headers).get("authorization")
+          return json({ repositories: auth === "Bearer token-17" ? [repository(1)] : [repository(20)] })
+        }
+        default: throw new Error(`Unexpected GitHub request ${pathname}`)
+      }
+    }, () => now)
+    assert.deepEqual(await github.monitorableRepositories(), [])
+    await github.configureApp(admin, { clientId: "client-id", clientSecret: randomBytes(32).toString("base64url"), privateKey })
+    // 18 is suspended and 19 is gone from GitHub. Only the active installations contribute.
+    assert.deepEqual(await github.monitorableRepositories({ fresh: true }), [
+      { id: 1, name: "example/repo-1", installationId: 17 }, { id: 20, name: "example/repo-20", installationId: 20 },
+    ])
+  })
+})
+
 describe("self-service GitHub access", () => {
   it("discovers an app installation that already existed before the admin saved credentials", async () => {
     const origin = "https://moyai.example.com"

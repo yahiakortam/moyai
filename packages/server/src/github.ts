@@ -105,6 +105,16 @@ function installationRefs(installations: Installation[]): Install[] {
 const RepositoryPageSchema = z.object({
   repositories: z.array(UserRepoSchema),
 })
+
+/** A repository the connected app can monitor. Names are lowercase and may change; the ID does not. */
+export interface MonitorableRepository {
+  id: number
+  name: string
+  installationId: number
+}
+// Issue monitoring reads reports and their linked pull requests, never code.
+const monitoringPermissions = { issues: "read", pull_requests: "read" }
+const monitorableCacheMs = 30_000
 const maxRepositoryPages = 10_000
 const repositoryPageConcurrency = 8
 const installationTokenCacheLimit = 128
@@ -211,6 +221,7 @@ export class GitHubAccess {
   private readonly multiPageCatalogs = new Set<string>()
   private readonly installationTokens = new Map<string, { token: string; expires: number }>()
   private legacyInstallationId?: number
+  private monitorable?: { key: string; expires: number; repositories: Promise<MonitorableRepository[]> }
   private readonly turnCredentials?: SecretBox
 
   constructor(
@@ -361,6 +372,40 @@ export class GitHubAccess {
     return installation.data
   }
 
+  /**
+   * Repositories where the connected app may read issues and pull requests. Unlike the workspace
+   * catalog this needs no code access and does not depend on who is asking. Answers are cached
+   * briefly. Pass `fresh` when an admin's action depends on the current list.
+   */
+  async monitorableRepositories({ fresh = false }: { fresh?: boolean } = {}): Promise<MonitorableRepository[]> {
+    const settings = await this.connections.settings()
+    const app = this.connections.app(settings)
+    if (!app) return []
+    const key = JSON.stringify([app.id, this.organization, settings?.installations.map(item => item.id)])
+    const cached = this.monitorable
+    if (!fresh && cached?.key === key && cached.expires > this.now()) return cached.repositories
+
+    const load = async () => {
+      const installations = this.connections.legacyApp
+        ? [await this.findInstallation()]
+        : await Promise.all((settings?.installations ?? []).map(item => this.refreshInstallation(app, item)))
+      const grants = await Promise.all(installations.map(async installation => {
+        if (!installation || installation.suspended_at || !canMonitorIssues(installation)) return []
+        const token = await this.createInstallationToken(app, installation.id, { permissions: monitoringPermissions })
+        const repositories = await this.installationRepositories(token, installation, false)
+        return repositories.filter(repository => !repository.archived).map(repository => ({
+          id: Number(repository.id), name: repository.fullName.toLowerCase(), installationId: installation.id,
+        }))
+      }))
+      return grants.flat().sort((a, b) => a.name.localeCompare(b.name))
+    }
+    const entry = { key, expires: this.now() + monitorableCacheMs, repositories: load() }
+    this.monitorable = entry
+    // A failure must not be served from the cache. The caller still receives the rejection.
+    entry.repositories.catch(() => { if (this.monitorable === entry) this.monitorable = undefined })
+    return entry.repositories
+  }
+
   /** Only the installed app can read monitored issues. Never fall back to a user's OAuth grant. */
   async readMonitoredIssue(ref: IssueRef): Promise<IssueSnapshot | null> {
     const [owner, name] = ref.repository.split("/")
@@ -376,10 +421,9 @@ export class GitHubAccess {
       if (error instanceof GitHubAccessError && [403, 404].includes(error.statusCode)) return null
       throw error
     }
-    if (installation.id !== ref.installationId || permission(installation.permissions.issues) === "none" ||
-        permission(installation.permissions.pull_requests) === "none") return null
+    if (installation.id !== ref.installationId || !canMonitorIssues(installation)) return null
     const token = await this.createInstallationToken(app, installation.id, {
-      repository_ids: [ref.repositoryId], permissions: { issues: "read", pull_requests: "read" },
+      repository_ids: [ref.repositoryId], permissions: monitoringPermissions,
     })
     const response = await this.request("/graphql", token, "POST", JSON.stringify({
       query: monitoredIssueQuery, variables: { owner, name, number: ref.number },
@@ -1228,6 +1272,10 @@ function pullRequestError(status: number, validation = "") {
 
 function permission(value: string | undefined): "none" | "read" | "write" {
   return value === "read" || value === "write" ? value : "none"
+}
+
+function canMonitorIssues(installation: Installation): boolean {
+  return permission(installation.permissions.issues) !== "none" && permission(installation.permissions.pull_requests) !== "none"
 }
 
 function hasContentsAccess(installation: Installation): boolean {

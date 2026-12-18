@@ -45,7 +45,7 @@ import { registerSlackFiles } from "./slack/files.js"
 import { registerSlackTools } from "./slack/tools.js"
 import { SlackWorkspace } from "./slack/workspace.js"
 import { GitHubAccess } from "./github.js"
-import { GitHubIssues } from "./github-issues.js"
+import { GitHubIssues, monitoringAvailable } from "./github-issues.js"
 import { mockIssueClassifier, type IssueClassifier } from "./issue-classifier.js"
 import { registerGitHubHook, registerGitHubRoutes } from "./routes/github.js"
 import { registerIssueRoutes } from "./routes/github-issues.js"
@@ -261,8 +261,8 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   }
   registerGitHubRoutes(app, config, github)
   registerIssueRoutes(app, config, store, github)
-  const issues = config.githubIssueRepositories.length
-    ? new GitHubIssues(config.githubIssueRepositories, store, github, deps.issueClassifier ?? mockIssueClassifier)
+  const issues = monitoringAvailable(config)
+    ? new GitHubIssues(store, github, deps.issueClassifier ?? mockIssueClassifier)
     : undefined
   if (issues) {
     app.addHook("onReady", async () => issues.start())

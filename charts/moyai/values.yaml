@@ -179,9 +179,6 @@ testServices:
 
 # Optional legacy GitHub overrides. Leave blank to connect GitHub in Moyai.
 github:
-  # Exact GitHub App repositories to monitor, e.g. ["example/project@12345"].
-  # Requires hooks.githubWebhookSecretExistingSecret. Monitoring never starts a session.
-  issueRepositories: []
   organization: ""
   appId: ""
   appSlug: ""

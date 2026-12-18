@@ -8,13 +8,21 @@ function key(repositoryId: number) {
   return `github:issue-policy:${repositoryId}`
 }
 
-export async function issuePolicy(store: Store, repositoryId: number): Promise<IssuePolicy> {
-  const setting = await store.getSetting(key(repositoryId))
-  // Only explicitly allowlisted repositories reach this point. Keep their
-  // existing read-only monitoring behavior until an admin changes it.
+// Installing the app never starts monitoring. A repository is monitored only after an admin saves a policy.
+function parsePolicy(setting: { value: Record<string, unknown> } | null | undefined): IssuePolicy {
   return setting ? IssuePolicySchema.parse(setting.value) : {
-    enabled: true, autoApprove: false, labels: [], waitMinutes: 0, maxConcurrency: 1, revision: "default",
+    enabled: false, autoApprove: false, labels: [], waitMinutes: 0, maxConcurrency: 1, revision: "default",
   }
+}
+
+export async function issuePolicy(store: Store, repositoryId: number): Promise<IssuePolicy> {
+  return parsePolicy(await store.getSetting(key(repositoryId)))
+}
+
+/** Which of these repositories have monitoring turned on, in one query. */
+export async function monitoredRepositoryIds(store: Store, repositoryIds: number[]): Promise<Set<number>> {
+  const settings = await store.getSettings(repositoryIds.map(key))
+  return new Set(repositoryIds.filter(id => parsePolicy(settings.get(key(id))).enabled))
 }
 
 export function savePolicy(store: Store, repositoryId: number, input: IssuePolicy) {
